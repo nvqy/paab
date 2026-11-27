@@ -4,7 +4,9 @@ import {
 	type AuditBodyConfig,
 	recordAuditEvent,
 	recordAuditEvents,
+	recordDailyLimitBlockedAudit,
 } from "../audit";
+import { newId } from "../db";
 import {
 	type AnswerFailureReason,
 	type AnswerQuestionInput,
@@ -25,6 +27,8 @@ import {
 	descriptionProblem,
 	listAllowedRecipients,
 	type PolicyReasonCode,
+	UTC_DAY_MS,
+	utcDayStart,
 } from "../policy";
 import type { Agent, UnixMillis } from "../types";
 import { type Frame, renderFramed } from "./frame";
@@ -172,6 +176,25 @@ const ask = defineTool({
 			blockedReason = submitted.reason;
 		} else {
 			blockedReason = decision.reasonCode;
+		}
+
+		if (blockedReason === "daily_limit_exceeded") {
+			const questionId = newId();
+			const dayStart = utcDayStart(ctx.now);
+			await recordDailyLimitBlockedAudit(
+				ctx.db,
+				ctx.audit,
+				{
+					occurredAt: ctx.now,
+					fromAgentId: ctx.agent.id,
+					toAgentId: decision.toAgentId,
+					categoryId: decision.categoryId,
+					messageId: questionId,
+				},
+				dayStart,
+				dayStart + UTC_DAY_MS,
+			);
+			return askResult(questionId);
 		}
 
 		const { questionId } = await recordBlockedQuestion(ctx.db, {
