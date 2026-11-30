@@ -370,6 +370,130 @@ describe("4 webhook triggers and non-blocking execution", () => {
 		expect(inboxAtDelay.text).toContain("kind: rejection");
 	});
 
+	it("Trigger 2 still wakes the asker at +60s after its delayed wake is coalesced into an immediate wake that is sent first", async () => {
+		await configureAgentWebhook(world.db, {
+			agentId: world.alice.agent.id,
+			url: "https://hooks.example.com/alice",
+			authMode: "bearer_header",
+			secret: "alice-secret",
+			actor: OWNER,
+			now: T0,
+		});
+		const fetcher: WebhookFetcher = vi.fn(
+			async () => new Response("ok", { status: 200 }),
+		);
+
+		// T0: the bridge blocks Alice's question; her wake is delayed by 60s.
+		const alice = await connectWithOptions(world.alice.token, { now: T0 });
+		const res = await call(alice, "ask", {
+			to: "bob",
+			category: "health",
+			question: "What is my blood pressure?",
+		});
+		const blockedQuestionId = questionIdOf(res.text);
+
+		// T0 + 10s: an unrelated immediate wake coalesces into the same pending
+		// row and is sent before the rejection becomes visible.
+		const pendingTasks: Promise<unknown>[] = [];
+		await notifyAgentImmediately(world.db, {
+			agentId: world.alice.agent.id,
+			now: T0 + 10_000,
+			audit: AUDIT_BODY_RECORDING_DISABLED,
+			waitUntil: (promise) => {
+				pendingTasks.push(promise);
+			},
+			fetcher,
+		});
+		await Promise.all(pendingTasks);
+		expect(fetcher).toHaveBeenCalledTimes(1);
+		const aliceEarly = await connectWithOptions(world.alice.token, {
+			now: T0 + 10_000,
+		});
+		expect(withoutFooter((await call(aliceEarly, "check_inbox")).text)).toBe(
+			"no new messages",
+		);
+
+		// A wake for the moment the rejection becomes visible is still pending.
+		const pending = (await listDeliveries(world.alice.agent.id)).filter(
+			(d) => d.status === "pending",
+		);
+		expect(pending).toHaveLength(1);
+		expect(pending[0]).toMatchObject({
+			attempts: 0,
+			nextAttemptAt: T0 + BRIDGE_REJECTION_DELAY_MS,
+		});
+
+		// T0 + 60s: cron wakes Alice again, and the rejection is now visible.
+		await runScheduledMaintenance(mcpEnv(), T0 + WEBHOOK_BLOCKED_DELAY_MS - 1, {
+			webhookFetcher: fetcher,
+		});
+		expect(fetcher).toHaveBeenCalledTimes(1);
+		await runScheduledMaintenance(mcpEnv(), T0 + WEBHOOK_BLOCKED_DELAY_MS, {
+			webhookFetcher: fetcher,
+		});
+		expect(fetcher).toHaveBeenCalledTimes(2);
+		expect(
+			(await listDeliveries(world.alice.agent.id)).every(
+				(d) => d.status === "delivered",
+			),
+		).toBe(true);
+		const aliceAtDelay = await connectWithOptions(world.alice.token, {
+			now: T0 + WEBHOOK_BLOCKED_DELAY_MS,
+		});
+		const inbox = await call(aliceAtDelay, "check_inbox");
+		expect(inbox.text).toContain(`question_id: ${blockedQuestionId}`);
+		expect(inbox.text).toContain("kind: rejection");
+	});
+
+	it("Trigger 2 still wakes the asker at +60s after its delayed wake is coalesced into a retry that succeeds first", async () => {
+		await configureAgentWebhook(world.db, {
+			agentId: world.alice.agent.id,
+			url: "https://hooks.example.com/alice",
+			authMode: "bearer_header",
+			secret: "alice-secret",
+			actor: OWNER,
+			now: T0,
+		});
+
+		// T0 - 30s: a wake to Alice fails once and waits to retry at T0 + 30s.
+		const deliveryId = await enqueueWake(world.db, {
+			agentId: world.alice.agent.id,
+			now: T0 - 30_000,
+		});
+		const first = await attemptWebhookDelivery(world.db, deliveryId as string, {
+			now: T0 - 30_000,
+			audit: AUDIT_BODY_RECORDING_DISABLED,
+			fetcher: async () => new Response("err", { status: 503 }),
+		});
+		expect(first).toMatchObject({
+			status: "retry_scheduled",
+			nextAttemptAt: T0 + 30_000,
+		});
+
+		// T0: the bridge blocks Alice's question; its delayed wake coalesces into
+		// the retry, which is due before the rejection becomes visible.
+		const alice = await connectWithOptions(world.alice.token, { now: T0 });
+		await call(alice, "ask", {
+			to: "bob",
+			category: "health",
+			question: "What is my blood pressure?",
+		});
+		expect(await listDeliveries(world.alice.agent.id)).toHaveLength(1);
+
+		const fetcher: WebhookFetcher = vi.fn(
+			async () => new Response("ok", { status: 200 }),
+		);
+		await runScheduledMaintenance(mcpEnv(), T0 + 30_000, {
+			webhookFetcher: fetcher,
+		});
+		expect(fetcher).toHaveBeenCalledTimes(1);
+
+		await runScheduledMaintenance(mcpEnv(), T0 + WEBHOOK_BLOCKED_DELAY_MS, {
+			webhookFetcher: fetcher,
+		});
+		expect(fetcher).toHaveBeenCalledTimes(2);
+	});
+
 	it("Trigger 3 (answer and decline): notifies asker immediately via waitUntil", async () => {
 		await configureAgentWebhook(world.db, {
 			agentId: world.alice.agent.id,

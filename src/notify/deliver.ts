@@ -328,6 +328,51 @@ async function recordDeliveryFailure(
 	};
 }
 
+/**
+ * After a wake is delivered, enqueues another wake for the earliest message
+ * addressed to `agentId` that is not yet visible (a bridge rejection delayed
+ * per design 3.4). Coalescing pulls a delayed wake into an earlier one, so
+ * without this the agent would not be woken when that message becomes
+ * visible. Never throws, so that one failure does not stop the cron batch.
+ */
+async function rescheduleWakeForDelayedMessages(
+	db: D1Database,
+	agentId: string,
+	now: UnixMillis,
+): Promise<void> {
+	try {
+		const row = await db
+			.prepare(
+				`SELECT MIN(available_at) AS next_available_at
+				FROM messages
+				WHERE to_agent_id = ?
+					AND status IN ('pending', 'sent')
+					AND received_at IS NULL
+					AND available_at > ?`,
+			)
+			.bind(agentId, now)
+			.first<{ next_available_at: number | null }>();
+		const nextAvailableAt = row?.next_available_at ?? null;
+		if (nextAvailableAt === null) {
+			return;
+		}
+		await enqueueWakeRecord(db, {
+			agentId,
+			now,
+			delayMs: nextAvailableAt - now,
+		});
+	} catch (error) {
+		try {
+			console.error("failed to reschedule webhook wake for delayed messages", {
+				agentId,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		} catch {
+			// Ignore logging errors.
+		}
+	}
+}
+
 async function deliverLoadedWebhook(
 	db: D1Database,
 	delivery: WebhookDelivery,
@@ -460,6 +505,7 @@ async function deliverLoadedWebhook(
 			occurredAt: now,
 			toAgentId: delivery.agentId,
 		});
+		await rescheduleWakeForDelayedMessages(db, delivery.agentId, now);
 		return { status: "delivered", attempts: nextAttempts };
 	}
 
