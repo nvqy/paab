@@ -1,4 +1,5 @@
 import {
+	type AdminErrorCode,
 	createCategory,
 	deleteCategory,
 	grantAllowRule,
@@ -9,9 +10,10 @@ import {
 	revokeAllowRule,
 } from "../../admin";
 import { adminRedirectResponse, type FlashKind } from "../flash";
-import { adminPageResponse } from "../layout";
+import { adminPageResponse, type FlashMessage } from "../layout";
 import type { AdminGetContext, AdminPostContext, AdminRoute } from "../router";
 import {
+	type RulesPageFormValues,
 	renderCategoryNotFoundPage,
 	renderDeleteCategoryPage,
 	renderRulesPage,
@@ -19,6 +21,24 @@ import {
 
 const RULES_PATH = "/admin/rules";
 const RULES_TITLE = "ルール・カテゴリ";
+
+function statusForAdminError(code: AdminErrorCode): number {
+	switch (code) {
+		case "not_found":
+			return 404;
+		case "duplicate_name":
+		case "duplicate_rule":
+			return 409;
+		case "invalid_name":
+		case "invalid_description":
+		case "invalid_limit":
+		case "invalid_input":
+		case "already_suspended":
+		case "already_active":
+		case "self_addressed":
+			return 400;
+	}
+}
 
 function ownerActor(ctx: AdminGetContext) {
 	return { actorType: "owner" as const, actorId: ctx.user.email };
@@ -32,7 +52,14 @@ function redirectRules(
 	return adminRedirectResponse(RULES_PATH, ctx.url, { kind, message });
 }
 
-async function handleGetRules(ctx: AdminGetContext): Promise<Response> {
+async function renderRulesScreen(
+	ctx: AdminGetContext,
+	options: {
+		status?: number;
+		flash?: FlashMessage;
+		formValues?: RulesPageFormValues;
+	} = {},
+): Promise<Response> {
 	const db = ctx.env.DB;
 	const [ruleGroups, agents, categories, changeLog] = await Promise.all([
 		listAllowRulesGrouped(db),
@@ -41,20 +68,28 @@ async function handleGetRules(ctx: AdminGetContext): Promise<Response> {
 		queryChangeLog(db),
 	]);
 
-	return adminPageResponse({
-		title: RULES_TITLE,
-		currentPath: RULES_PATH,
-		user: ctx.user,
-		devMode: ctx.devMode,
-		flash: ctx.flash,
-		body: renderRulesPage({
-			csrfToken: ctx.csrfToken,
-			ruleGroups,
-			agents,
-			categories,
-			changeLog,
-		}),
-	});
+	return adminPageResponse(
+		{
+			title: RULES_TITLE,
+			currentPath: RULES_PATH,
+			user: ctx.user,
+			devMode: ctx.devMode,
+			flash: options.flash ?? ctx.flash,
+			body: renderRulesPage({
+				csrfToken: ctx.csrfToken,
+				ruleGroups,
+				agents,
+				categories,
+				changeLog,
+				formValues: options.formValues,
+			}),
+		},
+		options.status ?? 200,
+	);
+}
+
+async function handleGetRules(ctx: AdminGetContext): Promise<Response> {
+	return renderRulesScreen(ctx);
 }
 
 async function handleGrantRule(ctx: AdminPostContext): Promise<Response> {
@@ -69,8 +104,14 @@ async function handleGrantRule(ctx: AdminPostContext): Promise<Response> {
 		actor: ownerActor(ctx),
 		now: ctx.now,
 	});
+	// Input errors write nothing, so re-render with the submitted values
+	// instead of redirecting; only a successful grant follows PRG.
 	if (!result.ok) {
-		return redirectRules(ctx, "error", result.message);
+		return renderRulesScreen(ctx, {
+			status: statusForAdminError(result.code),
+			flash: { kind: "error", message: result.message },
+			formValues: { fromAgentId, toAgentId, categoryId },
+		});
 	}
 
 	return redirectRules(ctx, "success", "許可ルールを追加しました。");
@@ -103,7 +144,11 @@ async function handleCreateCategory(ctx: AdminPostContext): Promise<Response> {
 		now: ctx.now,
 	});
 	if (!result.ok) {
-		return redirectRules(ctx, "error", result.message);
+		return renderRulesScreen(ctx, {
+			status: statusForAdminError(result.code),
+			flash: { kind: "error", message: result.message },
+			formValues: { categoryName: rawName },
+		});
 	}
 
 	return redirectRules(

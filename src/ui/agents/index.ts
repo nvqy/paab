@@ -1,4 +1,5 @@
 import {
+	type AdminErrorCode,
 	type ChangeActor,
 	configureAgentWebhook,
 	deleteAgent,
@@ -21,6 +22,7 @@ import { adminRedirectResponse, type FlashKind } from "../flash";
 import { adminPageResponse, type FlashMessage } from "../layout";
 import type { AdminGetContext, AdminPostContext, AdminRoute } from "../router";
 import {
+	type RegisterFormDraft,
 	renderAgentsPageBody,
 	renderDeleteConfirmBody,
 	renderIssuedTokenBody,
@@ -33,6 +35,10 @@ const NON_NEGATIVE_INT_PATTERN = /^\d+$/;
 
 function actorFrom(ctx: AdminPostContext): ChangeActor {
 	return { actorType: "owner", actorId: ctx.user.email };
+}
+
+function errorStatus(code: AdminErrorCode): 400 | 404 {
+	return code === "not_found" ? 404 : 400;
 }
 
 function redirectAgents(
@@ -78,6 +84,7 @@ async function renderAgentsList(
 	options: {
 		status?: number;
 		flash?: FlashMessage;
+		registerDraft?: RegisterFormDraft;
 	} = {},
 ): Promise<Response> {
 	const [agents, defaultOwnerId, webhooks] = await Promise.all([
@@ -100,6 +107,7 @@ async function renderAgentsList(
 				webhooksByAgentId,
 				defaultOwnerId,
 				csrfToken: ctx.csrfToken,
+				registerDraft: options.registerDraft,
 			}),
 		},
 		options.status ?? 200,
@@ -117,14 +125,30 @@ async function handleRegisterAgent(ctx: AdminPostContext): Promise<Response> {
 	);
 	const rawLimit = ctx.form.get("daily_question_limit");
 	const rawOwnerId = ctx.form.get("owner_id");
+	const registerDraft: RegisterFormDraft = {
+		name: name ?? "",
+		description,
+		dailyQuestionLimit: rawLimit ?? "",
+		ownerId: rawOwnerId ?? "",
+	};
 
+	// Input errors write nothing, so re-render with the draft instead of
+	// redirecting; only a successful registration follows Post/Redirect/Get.
 	if (name === null) {
-		return redirectAgents(ctx, "error", "エージェント名を入力してください");
+		return renderAgentsList(ctx, {
+			status: 400,
+			flash: { kind: "error", message: "エージェント名を入力してください" },
+			registerDraft,
+		});
 	}
 
 	const limit = parseDailyQuestionLimit(rawLimit);
 	if (!limit.ok) {
-		return redirectAgents(ctx, "error", limit.message);
+		return renderAgentsList(ctx, {
+			status: 400,
+			flash: { kind: "error", message: limit.message },
+			registerDraft,
+		});
 	}
 
 	const ownerId =
@@ -141,7 +165,11 @@ async function handleRegisterAgent(ctx: AdminPostContext): Promise<Response> {
 		now: ctx.now,
 	});
 	if (!result.ok) {
-		return redirectAgents(ctx, "error", result.message);
+		return renderAgentsList(ctx, {
+			status: errorStatus(result.code),
+			flash: { kind: "error", message: result.message },
+			registerDraft,
+		});
 	}
 
 	return redirectAgents(

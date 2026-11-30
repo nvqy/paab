@@ -557,10 +557,16 @@ describe("change_log ordering, validation errors, CSRF, and XSS escaping", () =>
 			to_agent_id: alice.id,
 			category_id: work.id,
 		});
-		expect(selfRule.status).toBe(200);
+		// Input errors re-render in place (no PRG) so the selections are kept.
+		expect(selfRule.status).toBe(400);
+		expect(selfRule.headers.get("Location")).toBeNull();
 		const selfRuleHtml = await selfRule.text();
 		expect(selfRuleHtml).toContain('class="banner banner-error"');
 		expect(selfRuleHtml).toContain("自分自身への質問を許可するルール");
+		expect(selfRuleHtml.split(`value="${alice.id}" selected`).length - 1).toBe(
+			2,
+		);
+		expect(selfRuleHtml).toContain(`value="${work.id}" selected`);
 
 		await adminPost("/admin/rules/grant", session, {
 			from_agent_id: alice.id,
@@ -572,24 +578,31 @@ describe("change_log ordering, validation errors, CSRF, and XSS escaping", () =>
 			to_agent_id: bob.id,
 			category_id: work.id,
 		});
-		expect(duplicateRule.status).toBe(200);
+		expect(duplicateRule.status).toBe(409);
 		const duplicateRuleHtml = await duplicateRule.text();
 		expect(duplicateRuleHtml).toContain('class="banner banner-error"');
 		expect(duplicateRuleHtml).toContain("同じ許可ルールがすでに存在します");
+		expect(duplicateRuleHtml).toContain(`value="${alice.id}" selected`);
+		expect(duplicateRuleHtml).toContain(`value="${bob.id}" selected`);
+		expect(duplicateRuleHtml).toContain(`value="${work.id}" selected`);
 
 		const badCategory = await adminPost("/admin/categories", session, {
 			name: "a,b",
 		});
-		expect(badCategory.status).toBe(200);
+		expect(badCategory.status).toBe(400);
+		expect(badCategory.headers.get("Location")).toBeNull();
 		const badCategoryHtml = await badCategory.text();
 		expect(badCategoryHtml).toContain('class="banner banner-error"');
 		expect(badCategoryHtml).toContain("カンマ");
+		expect(badCategoryHtml).toMatch(/id="category-name"[^>]*value="a,b"/);
 
 		const dupCategory = await adminPost("/admin/categories", session, {
 			name: " 仕事 ",
 		});
-		expect(dupCategory.status).toBe(200);
-		expect(await dupCategory.text()).toContain('class="banner banner-error"');
+		expect(dupCategory.status).toBe(409);
+		const dupCategoryHtml = await dupCategory.text();
+		expect(dupCategoryHtml).toContain('class="banner banner-error"');
+		expect(dupCategoryHtml).toMatch(/id="category-name"[^>]*value=" 仕事 "/);
 
 		const xssRes = await adminPost(
 			"/admin/categories",

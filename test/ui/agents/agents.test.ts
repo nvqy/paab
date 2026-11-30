@@ -669,12 +669,19 @@ describe("/admin/agents UI", () => {
 				},
 				T0 + 1,
 			);
-			expect(res.postResponse.status).toBe(303);
-			expect(res.location).toBe("/admin/agents");
-			expect(res.response.status).toBe(200);
+			// Input errors re-render in place (no PRG) so the form keeps its values.
+			expect(res.postResponse.status).toBe(400);
+			expect(res.location).toBeNull();
+			expect(
+				findSetCookie(res.postResponse, FLASH_COOKIE_NAME),
+			).toBeUndefined();
 			expect(res.html).toContain('class="banner banner-error"');
 			expect(res.html).toContain(
 				"1日あたりの質問数上限は0以上の整数で入力してください",
+			);
+			expect(res.html).toContain('value="&lt;script&gt;xss&lt;/script&gt;"');
+			expect(res.html).toMatch(
+				/<textarea\s+id="register-description"\s+name="description"\s+maxlength="1000"\s*>desc<\/textarea>/,
 			);
 			expect(res.html).not.toContain("<script>xss</script>");
 		}
@@ -694,7 +701,7 @@ describe("/admin/agents UI", () => {
 		expect(xssReg.html).toContain("&lt;script&gt;xss&lt;/script&gt;");
 		expect(xssReg.html).not.toContain("<script>xss</script>");
 
-		// Duplicate and invalid names are rejected cleanly via 303 + error flash.
+		// Duplicate and invalid names are rejected with 4xx and keep the draft.
 		await adminPost(
 			session,
 			"/admin/agents",
@@ -707,19 +714,36 @@ describe("/admin/agents UI", () => {
 			{ name: "muse", description: "dup", daily_question_limit: "5" },
 			T0 + 3,
 		);
-		expect(dup.postResponse.status).toBe(303);
+		expect(dup.postResponse.status).toBe(400);
+		expect(dup.location).toBeNull();
 		expect(dup.html).toContain('class="banner banner-error"');
 		expect(dup.html).toContain("すでに登録されています");
+		expect(dup.html).toContain('id="register-name"');
+		expect(dup.html).toMatch(/name="name"[^>]*value="muse"/);
 
+		const longDescription = `${"長い説明文".repeat(190)}\n<b>末尾</b>`;
 		const badName = await adminPost(
 			session,
 			"/admin/agents",
-			{ name: "bad,name", description: "ok", daily_question_limit: "5" },
+			{
+				name: "bad,name",
+				description: longDescription,
+				daily_question_limit: "7",
+				owner_id: "owner-draft",
+			},
 			T0 + 4,
 		);
-		expect(badName.postResponse.status).toBe(303);
+		expect(badName.postResponse.status).toBe(400);
+		expect(badName.location).toBeNull();
 		expect(badName.html).toContain('class="banner banner-error"');
 		expect(badName.html).toContain("改行・制御文字・カンマ");
+		expect(badName.html).toMatch(/name="name"[^>]*value="bad,name"/);
+		expect(badName.html).toContain(
+			`>${"長い説明文".repeat(190)}\n&lt;b&gt;末尾&lt;/b&gt;</textarea>`,
+		);
+		expect(badName.html).toMatch(/name="daily_question_limit"[^>]*value="7"/);
+		expect(badName.html).toMatch(/name="owner_id"[^>]*value="owner-draft"/);
+		expect(await findAgentIdByName("bad,name").catch(() => null)).toBeNull();
 
 		// Invalid integer on edit leaves DB untouched.
 		const museId = await findAgentIdByName("muse");
