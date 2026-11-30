@@ -172,7 +172,10 @@ export async function countUnrevertedAdminBotChanges(
 	return row?.count ?? 0;
 }
 
-/** Counts `admin_bot` mutations recorded in `change_log` within the rolling window ending at `now`. */
+/**
+ * Counts `admin_bot` mutations recorded in `change_log` within the rolling window ending at `now`.
+ * Owner-approved proposals (non-null `approver_id`) are excluded so they do not consume the bot's limit.
+ */
 export async function countRecentAdminBotMutations(
 	db: D1Database,
 	now: UnixMillis,
@@ -183,7 +186,7 @@ export async function countRecentAdminBotMutations(
 		.prepare(
 			`SELECT COUNT(*) AS count
 			FROM change_log
-			WHERE actor_type = 'admin_bot' AND occurred_at >= ?`,
+			WHERE actor_type = 'admin_bot' AND approver_id IS NULL AND occurred_at >= ?`,
 		)
 		.bind(since)
 		.first<{ count: number }>();

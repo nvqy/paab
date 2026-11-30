@@ -11,6 +11,8 @@ import {
 	suspendAgent,
 } from "../../src/admin";
 import {
+	approveProposal,
+	createProposal,
 	designateAdminBot,
 	handleAdminMcpRequest,
 	issueAdminBotToken,
@@ -597,6 +599,29 @@ describe("/mcp/admin hourly mutation rate limit", () => {
 			agent: "grok",
 		});
 		expect(afterWindow.isError).toBe(false);
+	});
+
+	it("does not count owner-approved proposals against the admin bot mutation limit", async () => {
+		const proposal = await createProposal(db, {
+			proposerAgentId: muse.id,
+			payload: { kind: "create_category", name: "travel" },
+			reason: "Owner wants a travel category",
+			now: T0,
+		});
+		if (!proposal.ok) throw new Error("createProposal failed");
+		const approved = await approveProposal(db, {
+			proposalId: proposal.data.proposal.id,
+			approverId: OWNER.actorId,
+			now: T0 + 5,
+		});
+		if (!approved.ok) throw new Error("approveProposal failed");
+
+		const client = await connectAdmin(adminToken, {
+			env: { DB: env.DB, ADMIN_BOT_HOURLY_MUTATION_LIMIT: "1" },
+			now: T0 + 10,
+		});
+		const suspended = await call(client, "suspend_agent", { agent: "grok" });
+		expect(suspended.isError).toBe(false);
 	});
 
 	it("enforces the default 60/hour mutation limit when ADMIN_BOT_HOURLY_MUTATION_LIMIT is unset", async () => {
