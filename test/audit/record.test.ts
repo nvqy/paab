@@ -4,10 +4,10 @@ import {
 	AUDIT_WRITE_CHUNK,
 	type AuditBodyConfig,
 	type AuditEvent,
+	hasDailyLimitBlockedAudit,
 	queryAuditLog,
 	recordAuditEvent,
 	recordAuditEvents,
-	recordDailyLimitBlockedAudit,
 } from "../../src/audit";
 import type { AuditLogRow } from "../../src/db";
 import { AUDIT_EVENT_TYPES } from "../../src/types";
@@ -455,130 +455,70 @@ describe("recordAuditEvent", () => {
 	});
 });
 
-describe("recordDailyLimitBlockedAudit", () => {
-	it("writes at most one row per agent per UTC day and skips INSERT on repeats", async () => {
-		expect(
-			await recordDailyLimitBlockedAudit(
-				db,
-				RECORDING,
-				{
-					occurredAt: T0,
-					fromAgentId: "agent-a",
-					toAgentId: "agent-b",
-					categoryId: "category-schedule",
-					messageId: "q-1",
-				},
-				T0,
-				T0 + DAY_MS,
-			),
-		).toBe(true);
+describe("hasDailyLimitBlockedAudit", () => {
+	const limitEvent = (
+		fromAgentId: string,
+		occurredAt: number,
+		reasonCode:
+			| "daily_limit_exceeded"
+			| "no_allow_rule" = "daily_limit_exceeded",
+	): AuditEvent => ({
+		eventType: "question_blocked",
+		occurredAt,
+		fromAgentId,
+		toAgentId: "agent-b",
+		categoryId: "category-schedule",
+		reasonCode,
+		messageId: `q-${fromAgentId}-${occurredAt}`,
+	});
 
-		const prepare = vi.spyOn(db, "prepare");
+	it("finds only the agent's daily_limit_exceeded row within the given UTC day", async () => {
 		expect(
-			await recordDailyLimitBlockedAudit(
-				db,
-				RECORDING,
-				{
-					occurredAt: T0 + 1000,
-					fromAgentId: "agent-a",
-					toAgentId: "agent-b",
-					categoryId: "category-schedule",
-					messageId: "q-2",
-				},
-				T0,
-				T0 + DAY_MS,
-			),
+			await hasDailyLimitBlockedAudit(db, "agent-a", T0, T0 + DAY_MS),
 		).toBe(false);
-		expect(prepare.mock.calls.some(([sql]) => /INSERT/i.test(sql))).toBe(false);
-		prepare.mockRestore();
 
-		// Another agent on the same day gets its own single row.
+		await recordAuditEvent(
+			db,
+			RECORDING,
+			limitEvent("agent-a", T0, "no_allow_rule"),
+		);
+		await recordAuditEvent(db, RECORDING, limitEvent("agent-b", T0 + 1));
+		await recordAuditEvent(db, RECORDING, limitEvent("agent-a", T0 - 1));
 		expect(
-			await recordDailyLimitBlockedAudit(
-				db,
-				RECORDING,
-				{
-					occurredAt: T0 + 2000,
-					fromAgentId: "agent-b",
-					toAgentId: "agent-a",
-					categoryId: "category-schedule",
-					messageId: "q-3",
-				},
-				T0,
-				T0 + DAY_MS,
-			),
+			await hasDailyLimitBlockedAudit(db, "agent-a", T0, T0 + DAY_MS),
+		).toBe(false);
+
+		await recordAuditEvent(db, RECORDING, limitEvent("agent-a", T0 + 2));
+		expect(
+			await hasDailyLimitBlockedAudit(db, "agent-a", T0, T0 + DAY_MS),
 		).toBe(true);
-
-		// Next UTC day allows agent-a to record one new row.
 		expect(
-			await recordDailyLimitBlockedAudit(
+			await hasDailyLimitBlockedAudit(
 				db,
-				RECORDING,
-				{
-					occurredAt: T0 + DAY_MS,
-					fromAgentId: "agent-a",
-					toAgentId: "agent-b",
-					categoryId: "category-schedule",
-					messageId: "q-4",
-				},
+				"agent-a",
 				T0 + DAY_MS,
 				T0 + 2 * DAY_MS,
 			),
-		).toBe(true);
-
-		const rows = await storedRows();
-		expect(
-			rows.map((row) => [row.from_agent_id, row.message_id, row.body]),
-		).toEqual([
-			["agent-a", "q-1", null],
-			["agent-b", "q-3", null],
-			["agent-a", "q-4", null],
-		]);
+		).toBe(false);
 	});
 
-	it("writes only one row under concurrent first hits", async () => {
-		const results = await Promise.all(
-			Array.from({ length: 5 }, (_, i) =>
-				recordDailyLimitBlockedAudit(
-					db,
-					AUDIT_BODY_RECORDING_DISABLED,
-					{
-						occurredAt: T0 + i,
-						fromAgentId: "agent-a",
-						toAgentId: "agent-b",
-						categoryId: "category-schedule",
-						messageId: `q-${i}`,
-					},
-					T0,
-					T0 + DAY_MS,
-				),
-			),
+	it("only reads", async () => {
+		const prepare = vi.spyOn(db, "prepare");
+		await hasDailyLimitBlockedAudit(db, "agent-a", T0, T0 + DAY_MS);
+		expect(prepare.mock.calls.every(([sql]) => /^\s*SELECT/i.test(sql))).toBe(
+			true,
 		);
-		expect(results.filter(Boolean)).toHaveLength(1);
-		expect(await storedRows()).toHaveLength(1);
 	});
 
-	it("resolves to false without throwing when D1 fails", async () => {
-		const error = vi.spyOn(console, "error").mockImplementation(() => {});
+	it("rejects when D1 fails, rather than reporting no row", async () => {
 		const failingDb = {
 			prepare() {
 				throw new Error("D1 is down");
 			},
 		} as unknown as D1Database;
 
-		expect(
-			await recordDailyLimitBlockedAudit(
-				failingDb,
-				AUDIT_BODY_RECORDING_DISABLED,
-				{
-					occurredAt: T0,
-					fromAgentId: "agent-a",
-					messageId: "q-err",
-				},
-				T0,
-				T0 + DAY_MS,
-			),
-		).toBe(false);
-		expect(error).toHaveBeenCalledTimes(1);
+		await expect(
+			hasDailyLimitBlockedAudit(failingDb, "agent-a", T0, T0 + DAY_MS),
+		).rejects.toThrow("D1 is down");
 	});
 });

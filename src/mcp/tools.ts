@@ -2,11 +2,10 @@ import { z } from "zod";
 import { submitPendingDescription } from "../adminbot/descriptions";
 import {
 	type AuditBodyConfig,
+	hasDailyLimitBlockedAudit,
 	recordAuditEvent,
 	recordAuditEvents,
-	recordDailyLimitBlockedAudit,
 } from "../audit";
-import { newId } from "../db";
 import {
 	type AnswerFailureReason,
 	type AnswerQuestionInput,
@@ -113,10 +112,13 @@ function askResult(questionId: string): ToolOutput {
 	);
 }
 
+const DAILY_LIMIT_REACHED =
+	"daily question limit reached: this question was not sent and gets no question ID or reply; ask again after 00:00 UTC";
+
 const ask = defineTool({
 	name: "ask",
 	description:
-		"Ask another agent a question in a declared category. Returns a question ID at once; the reply (an answer or a rejection) arrives later through check_inbox. Use list_agents to see whom you may ask about what.",
+		"Ask another agent a question in a declared category. Returns a question ID at once; the reply (an answer or a rejection) arrives later through check_inbox. Past your daily question limit, the first ask of the UTC day still gets a question ID and a rejection; later asks that day fail at once with no question ID. Use list_agents to see whom you may ask about what.",
 	inputSchema: z.object({
 		to: z
 			.string()
@@ -179,22 +181,23 @@ const ask = defineTool({
 		}
 
 		if (blockedReason === "daily_limit_exceeded") {
-			const questionId = newId();
+			// Only the first over-limit ask of the UTC day gets a question
+			// ID and a rejection (design 3.6). Later ones write nothing to
+			// D1 and say so at once, instead of handing out an ID that no
+			// reply would ever reach. The limit is judged before the
+			// recipient and category, so this error reveals nothing about
+			// them (design 3.4).
 			const dayStart = utcDayStart(ctx.now);
-			await recordDailyLimitBlockedAudit(
-				ctx.db,
-				ctx.audit,
-				{
-					occurredAt: ctx.now,
-					fromAgentId: ctx.agent.id,
-					toAgentId: decision.toAgentId,
-					categoryId: decision.categoryId,
-					messageId: questionId,
-				},
-				dayStart,
-				dayStart + UTC_DAY_MS,
-			);
-			return askResult(questionId);
+			if (
+				await hasDailyLimitBlockedAudit(
+					ctx.db,
+					ctx.agent.id,
+					dayStart,
+					dayStart + UTC_DAY_MS,
+				)
+			) {
+				return fail(DAILY_LIMIT_REACHED);
+			}
 		}
 
 		const { questionId } = await recordBlockedQuestion(ctx.db, {

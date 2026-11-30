@@ -138,7 +138,7 @@ describe("a question the bridge does not allow", () => {
 		expect(await inbox(bob)).toEqual([rejectionOf(questionId)]);
 	});
 
-	it("over the daily limit never reaches bob and suppresses repeated writes", async () => {
+	it("over the daily limit never reaches bob, rejects once, and refuses the rest", async () => {
 		const limit = 2;
 		await connectBoth(
 			await startBridge({
@@ -153,12 +153,17 @@ describe("a question the bridge does not allow", () => {
 		const first = await ask(alice, "bob", "予定");
 		const second = await ask(alice, "bob", "予定");
 		const overLimit = await ask(alice, "bob", "予定");
-		const overLimitAgain = await ask(alice, "bob", "予定");
-		expect(overLimitAgain).not.toBe(overLimit);
+		const overLimitAgain = await call(alice, "ask", {
+			to: "bob",
+			category: "予定",
+			question: QUESTION,
+		});
+		expect(overLimitAgain.isError).toBe(true);
+		expect(() => questionIdOf(overLimitAgain.text)).toThrow();
 
 		const delivered = (await inbox(bob)).map(questionIdOf);
 		expect(delivered.sort()).toEqual([first, second].sort());
-		expect(await inbox(alice)).toEqual([]);
+		expect(await inbox(alice)).toEqual([rejectionOf(overLimit)]);
 		const limitAudits = (await auditLog()).filter(
 			(entry) =>
 				entry.eventType === "question_blocked" &&

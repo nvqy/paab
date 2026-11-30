@@ -27,6 +27,29 @@ async function messageCount(): Promise<number> {
 	return row?.n ?? 0;
 }
 
+async function limitAudits() {
+	return (await queryAuditLog(world.db)).filter(
+		(entry) =>
+			entry.eventType === "question_blocked" &&
+			entry.reasonCode === "daily_limit_exceeded",
+	);
+}
+
+/** Row counts of every table an `ask` can write to. */
+async function rowCounts() {
+	const count = async (table: string) =>
+		(
+			await world.db
+				.prepare(`SELECT COUNT(*) AS n FROM ${table}`)
+				.first<{ n: number }>()
+		)?.n ?? 0;
+	return {
+		messages: await count("messages"),
+		audit: await count("audit_log"),
+		deliveries: await count("webhook_deliveries"),
+	};
+}
+
 describe("ask", () => {
 	it("answers an allowed and a denied question with the same text", async () => {
 		const alice = await connect(world.alice.token);
@@ -265,7 +288,7 @@ describe("ask", () => {
 		expect(reasonByMessage.get(overLimitId)).toBe("daily_limit_exceeded");
 	});
 
-	it("suppresses message rows, delayed webhooks, and repeat audit rows after daily_question_limit", async () => {
+	it("rejects the first over-limit ask of a UTC day through the inbox and refuses later ones without writing", async () => {
 		await world.db
 			.prepare("UPDATE agents SET daily_question_limit = 2 WHERE id = ?")
 			.bind(world.alice.agent.id)
@@ -296,90 +319,79 @@ describe("ask", () => {
 		const normalize = (text: string) =>
 			withoutFooter(text).replace(questionIdOf(text), "<id>");
 
-		// Repeat over-limit asks (both allowed targets and disallowed targets).
+		// The first over-limit ask reads like any other ask and gets a
+		// rejection, a daily_limit_exceeded audit row and a delayed wake.
 		const over1 = await call(alice, "ask", {
 			to: "bob",
 			category: "schedule",
 			question: "Third?",
 		});
-		const over2 = await call(alice, "ask", {
-			to: "bob",
-			category: "schedule",
-			question: "Fourth?",
-		});
-		const overDisallowed = await call(alice, "ask", {
-			to: "bob",
-			category: "health",
-			question: "Disallowed after limit?",
-		});
-		const overUnknown = await call(alice, "ask", {
-			to: "nobody",
-			category: "schedule",
-			question: "Unknown recipient after limit?",
-		});
+		expect(over1.isError).toBe(false);
+		expect(normalize(over1.text)).toBe(normalize(accepted1.text));
+		const over1Id = questionIdOf(over1.text);
+		expect(await messageCount()).toBe(4);
+		expect(await limitAudits()).toMatchObject([
+			{
+				fromAgentId: world.alice.agent.id,
+				toAgentId: world.bob.agent.id,
+				categoryId: world.schedule.id,
+				messageId: over1Id,
+				outcome: "denied",
+			},
+		]);
+		const writesAfterFirst = await rowCounts();
+		expect(writesAfterFirst.deliveries).toBe(1);
 
-		for (const res of [over1, over2, overDisallowed, overUnknown]) {
-			expect(res.isError).toBe(false);
-			expect(normalize(res.text)).toBe(normalize(accepted1.text));
-			expect(unreadCount(res.text)).toBe(0);
+		// Later asks that day, allowed targets or not, fail at once with no
+		// question ID and write nothing.
+		for (const args of [
+			{ to: "bob", category: "schedule", question: "Fourth?" },
+			{ to: "bob", category: "health", question: "Disallowed after limit?" },
+			{ to: "nobody", category: "schedule", question: "Unknown after limit?" },
+		]) {
+			const refused = await call(alice, "ask", args);
+			expect(refused.isError).toBe(true);
+			expect(withoutFooter(refused.text)).toContain(
+				"daily question limit reached",
+			);
+			expect(() => questionIdOf(refused.text)).toThrow();
 		}
-		expect(questionIdOf(over1.text)).not.toBe(questionIdOf(over2.text));
+		expect(await rowCounts()).toEqual(writesAfterFirst);
 
-		// Zero new rows in messages and zero delayed webhooks scheduled for alice.
-		expect(await messageCount()).toBe(2);
-		const deliveries = await world.db
-			.prepare(
-				"SELECT COUNT(*) AS n FROM webhook_deliveries WHERE agent_id = ?",
-			)
-			.bind(world.alice.agent.id)
-			.first<{ n: number }>();
-		expect(deliveries?.n).toBe(0);
-
-		// At most one daily_limit_exceeded audit row on Day 1.
-		const day1LimitAudits = (await queryAuditLog(world.db)).filter(
-			(entry) =>
-				entry.eventType === "question_blocked" &&
-				entry.reasonCode === "daily_limit_exceeded",
+		// The rejection for the first over-limit ask reaches alice's inbox.
+		const inbox = await call(alice, "check_inbox");
+		expect(withoutFooter(inbox.text)).toMatch(
+			new RegExp(
+				`^kind: rejection\nmessage_id: \\S+\nquestion_id: ${over1Id}$`,
+				"m",
+			),
 		);
-		expect(day1LimitAudits).toHaveLength(1);
-		expect(day1LimitAudits[0]).toMatchObject({
-			fromAgentId: world.alice.agent.id,
-			toAgentId: world.bob.agent.id,
-			categoryId: world.schedule.id,
-			messageId: questionIdOf(over1.text),
-			outcome: "denied",
-		});
 
-		// Next UTC day resets both the daily question limit and the daily audit cap.
+		// The next UTC day resets both the limit and the one rejection a day.
 		const aliceDay2 = await connect(world.alice.token, { now: T0 + DAY_MS });
 		await askBob(aliceDay2, "Day 2 first");
 		await askBob(aliceDay2, "Day 2 second");
-		expect(await messageCount()).toBe(4);
-
 		const day2Over1 = await call(aliceDay2, "ask", {
 			to: "bob",
 			category: "schedule",
 			question: "Day 2 third",
 		});
+		expect(day2Over1.isError).toBe(false);
+		const day2Writes = await rowCounts();
 		const day2Over2 = await call(aliceDay2, "ask", {
 			to: "bob",
 			category: "schedule",
 			question: "Day 2 fourth",
 		});
-		expect(unreadCount(day2Over1.text)).toBe(0);
-		expect(unreadCount(day2Over2.text)).toBe(0);
-		expect(await messageCount()).toBe(4);
+		expect(day2Over2.isError).toBe(true);
+		expect(await rowCounts()).toEqual(day2Writes);
 
-		const allLimitAudits = (await queryAuditLog(world.db)).filter(
-			(entry) =>
-				entry.eventType === "question_blocked" &&
-				entry.reasonCode === "daily_limit_exceeded",
-		);
-		expect(allLimitAudits).toHaveLength(2);
-		expect(allLimitAudits[1]?.messageId).toBe(questionIdOf(day2Over1.text));
+		const audits = await limitAudits();
+		expect(audits).toHaveLength(2);
+		expect(audits[1]?.messageId).toBe(questionIdOf(day2Over1.text));
 	});
 
-	it("keeps non-limit bridge blocks recorded until daily_question_limit is reached, then stops writing messages", async () => {
+	it("keeps non-limit bridge blocks recorded until daily_question_limit is reached, then rejects once and stops writing", async () => {
 		await world.db
 			.prepare("UPDATE agents SET daily_question_limit = 2 WHERE id = ?")
 			.bind(world.alice.agent.id)
@@ -399,15 +411,26 @@ describe("ask", () => {
 		});
 		expect(await messageCount()).toBe(4);
 
-		// A third disallowed ask now hits daily_limit_exceeded and writes zero messages.
-		const afterLimit = await call(alice, "ask", {
+		// A third disallowed ask hits daily_limit_exceeded for the first time
+		// today, so it still gets a question ID and a rejection.
+		const firstOver = await call(alice, "ask", {
 			to: "bob",
 			category: "health",
 			question: "Disallowed 3",
 		});
-		expect(afterLimit.isError).toBe(false);
-		expect(await messageCount()).toBe(4);
-		expect(unreadCount(afterLimit.text)).toBe(2);
+		expect(firstOver.isError).toBe(false);
+		questionIdOf(firstOver.text);
+		expect(await messageCount()).toBe(6);
+		expect(unreadCount(firstOver.text)).toBe(3);
+
+		const refused = await call(alice, "ask", {
+			to: "bob",
+			category: "health",
+			question: "Disallowed 4",
+		});
+		expect(refused.isError).toBe(true);
+		expect(await messageCount()).toBe(6);
+		expect(unreadCount(refused.text)).toBe(3);
 	});
 });
 
