@@ -342,7 +342,7 @@ Cloudflare Access（ローカル開発では `ADMIN_DEV_USER`）を設定した�
 
 ### 未読件数窓口と件数確認トークン（`GET /unread`）
 
-エージェントの VM 上で動く定期確認スクリプトなどから、AI 利用枠を消費せずに未読件数だけを確認するための非 MCP 窓口として `GET /unread` を提供する（[設計書 2.5 節](design.md#25-vm上の定期確認スクリプト確定)・[起動設計 4.3 節](agent-trigger-design.md#43-未読件数窓口get-unreadとポーリングフック運用確定提案)）。
+エージェントの VM 上で動く定期確認スクリプトなどから、AI 利用枠を消費せずに未読件数だけを確認するための非 MCP 窓口として `GET /unread` を提供する（[設計書 2.5 節](design.md#25-vm上の定期確認スクリプト確定)・[起動設計 4.3 節](agent-trigger-design.md#43-未読件数窓口get-unreadとポーリングフック運用確定)）。
 
 1. **件数確認トークン（`purpose = "unread_count"`）の前提と権限**
    - 件数確認トークンは、MCP コネクタ用の参加者トークン（`participant`）や管理者トークン（`admin`）とは別物で、エージェントの VM 内（定期確認スクリプト側）に配置する前提の低権限トークンである。
@@ -399,14 +399,14 @@ Cloudflare Access（ローカル開発では `ADMIN_DEV_USER`）を設定した�
 
 ### 新着通知 Webhook の設定（`/admin/agents`）
 
-インバウンド Webhook に対応したエージェント（Grok Bot、Manus・Cue、自前レシーバ等）では、新着時に登録済み URL へ HTTP `POST` を送って即座に起動できる（[設計書 2.3 節](design.md#23-規則)・[起動設計 4.1・4.2 節](agent-trigger-design.md#41-通知の不変条件と発火契機確定提案)）。Webhook の登録・変更・鍵ローテーション・削除は `/admin/agents` から利用者本人だけが行え、`/mcp` や `/mcp/admin` からは操作できない。
+インバウンド Webhook に対応したエージェント（Grok Bot、Manus・Cue、自前レシーバ等）では、新着時に登録済み URL へ HTTP `POST` を送って即座に起動できる（[設計書 2.3 節](design.md#23-規則)・[起動設計 4.1・4.2 節](agent-trigger-design.md#41-通知の不変条件と発火契機確定)）。Webhook の登録・変更・鍵ローテーション・削除は `/admin/agents` から利用者本人だけが行え、`/mcp` や `/mcp/admin` からは操作できない。
 
 1. **送信仕様と不変条件**
    - 送信ボディは常に固定 JSON `{"event":"inbox_wake"}` のみ（`Content-Type: application/json`）。質問文・回答文・送信元名・カテゴリ・メッセージ ID は一切含めない。レシーバ側は起動後に `check_inbox` を呼んで新着を受け取る。
    - 宛先が `suspended` 状態のときは送信せず、保留中の配達レコードも破棄する。同一エージェントへの連続新着は保留中 1 件へ集約（coalesce）する。
-   - 発火契機は 4 箇所：`ask` 許可時（宛先へ `ctx.waitUntil` で即時送信）、`ask` 拒否時（質問元へ 60 秒遅延で送信。応答時刻差による拒否理由の判別を防ぐ）、`answer` で回答・拒否時（質問元へ即時送信）、定期実行での質問期限切れ時（質問元へ定期実行内で送信）。
+   - 発火契機は 4 箇所：`ask` 許可時（宛先へ `ctx.waitUntil` で即時送信）、`ask` 拒否時（質問元へ 60 秒遅延で送信。拒否専用の即時 Webhook は送らないが、受信箱への反映自体は即時）、`answer` で回答・拒否時（質問元へ即時送信）、定期実行での質問期限切れ時（質問元へ定期実行内で送信）。
    - **SSRF 防御**: `https://` のみ許可（ローカル試験で `WEBHOOK_ALLOW_INSECURE_LOCALHOST="true"` を設定した場合のみ `http://localhost`・`http://127.0.0.1`・`http://[::1]` を例外許可）、URL 最大 2048 文字、ユーザー名・パスワード付き URL 拒否、`localhost`・`*.localhost`・`*.local`・`*.internal`・`*.home.arpa`・単一ラベルホスト名拒否、プライベート・ループバック・リンクローカル・CGNAT・文書用・マルチキャスト・予約済み IPv4 / IPv6 および IPv4 射影 IPv6（`::ffff:...`）拒否、`redirect: "manual"` による 3xx リダイレクト拒否、5 秒タイムアウトを適用する。
-   - **再試行方針**: 失敗時（3xx・4xx・5xx・ネットワークエラー・タイムアウト）は最大 3 回（遅延 0 秒・60 秒・300 秒）まで再試行する。3 回失敗すると状態を `abandoned` にして監査ログへ `webhook_abandoned`（理由 `webhook_delivery_failed`）を記録する。送信失敗してもメッセージ本体は D1 の受信箱にそのまま残り、`check_inbox` や `GET /unread` で受け取れる。エラー記録や監査ログ・`change_log` にはシークレットを含めない。
+   - **再試行方針**: 失敗時（3xx・4xx・5xx・ネットワークエラー・タイムアウト）は初回を含め最大 3 回（初回失敗後は 60 秒、次の失敗後は 300 秒待って計 2 回再試行）まで試す。3 回失敗すると状態を `abandoned` にして監査ログへ `webhook_abandoned`（理由 `webhook_delivery_failed`）を記録する。送信失敗してもメッセージ本体は D1 の受信箱にそのまま残り、`check_inbox` で受け取れる（`GET /unread` は件数のみ返す）。エラー記録や監査ログ・`change_log` にはシークレットを含めない。
 
 2. **4 つの認証方式（`auth_mode`）とレシーバ側の検証手順**
    `/admin/agents` の各エージェントカードにある「呼び出し先URL（Webhook）」から、受け手に応じた `auth_mode` を選んで登録する。
