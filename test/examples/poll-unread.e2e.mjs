@@ -916,3 +916,104 @@ test("bearer token is passed via curl --config - stdin and never appears in curl
 		`header = "Authorization: Bearer ${secretToken}"\n`,
 	);
 });
+
+test("overlapping concurrent invocations sharing a state file invoke wake only once", async (t) => {
+	const token = "unread-token-concurrent";
+	const server = await startMockUnreadServer(token);
+	const dir = makeTempDir();
+	t.after(async () => {
+		await server.close();
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	const stateFile = path.join(dir, "state/unread-count");
+	const logFile = path.join(dir, "wake-calls.log");
+	const startedFile = path.join(dir, "wake-started");
+	const wakeScript = path.join(dir, "slow-wake.sh");
+	writeFileSync(
+		wakeScript,
+		[
+			"#!/bin/sh",
+			"set -eu",
+			`: > "${startedFile}"`,
+			"sleep 0.4",
+			`printf 'arg1=%s arg2=%s\\n' "$1" "$2" >> "${logFile}"`,
+			"",
+		].join("\n"),
+		"utf8",
+	);
+	chmodSync(wakeScript, 0o755);
+
+	server.setCount(1);
+	const env = {
+		HOME: dir,
+		PAAB_URL: server.baseUrl,
+		PAAB_UNREAD_TOKEN: token,
+		PAAB_STATE_FILE: stateFile,
+		PAAB_WAKE_SCRIPT: wakeScript,
+		PAAB_WAKE_COOLDOWN_SECONDS: "60",
+	};
+
+	const firstRun = runPoll(env);
+	// Wait until the first invocation has entered the wake script
+	const deadline = Date.now() + 3000;
+	while (!existsSync(startedFile) && Date.now() < deadline) {
+		await new Promise((r) => setTimeout(r, 20));
+	}
+	assert.equal(
+		existsSync(startedFile),
+		true,
+		"first wake script did not start",
+	);
+
+	const secondRun = runPoll(env);
+	const [res1, res2] = await Promise.all([firstRun, secondRun]);
+	assert.equal(res1.status, 0, res1.stderr);
+	assert.equal(res2.status, 0, res2.stderr);
+
+	const calls = readFileSync(logFile, "utf8")
+		.split("\n")
+		.filter((line) => line.length > 0);
+	assert.equal(
+		calls.length,
+		1,
+		`expected wake to be called once, got ${calls.length}: ${JSON.stringify(calls)}`,
+	);
+});
+
+test("out-of-range PAAB_WAKE_COOLDOWN_SECONDS fails before making any HTTP request", async (t) => {
+	const token = "unread-token-overflow";
+	const server = await startMockUnreadServer(token);
+	const dir = makeTempDir();
+	t.after(async () => {
+		await server.close();
+		rmSync(dir, { recursive: true, force: true });
+	});
+
+	const stateFile = path.join(dir, "state/unread-count");
+	const wake = createRecorderWakeScript(dir);
+	server.setCount(1);
+
+	for (const badCooldown of ["99999999999999999999", "2147483648"]) {
+		const res = await runPoll({
+			HOME: dir,
+			PAAB_URL: server.baseUrl,
+			PAAB_UNREAD_TOKEN: token,
+			PAAB_STATE_FILE: stateFile,
+			PAAB_WAKE_SCRIPT: wake.scriptPath,
+			PAAB_WAKE_COOLDOWN_SECONDS: badCooldown,
+		});
+		assert.notEqual(
+			res.status,
+			0,
+			`expected non-zero exit for cooldown=${badCooldown}`,
+		);
+		assert.match(res.stderr, /PAAB_WAKE_COOLDOWN_SECONDS/);
+	}
+	assert.equal(
+		server.requests.length,
+		0,
+		"expected no HTTP requests for out-of-range cooldown",
+	);
+	assert.equal(wake.readCalls().length, 0);
+});

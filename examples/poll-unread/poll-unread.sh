@@ -26,6 +26,33 @@ is_non_neg_int() {
 	esac
 }
 
+# Check whether $1 is a non-negative integer within signed 32-bit range (0..2147483647)
+# without triggering overflow in 32-bit POSIX test/[.
+is_non_neg_int32() {
+	is_non_neg_int "$1" || return 1
+	if [ "${#1}" -lt 10 ]; then
+		return 0
+	fi
+	if [ "${#1}" -gt 10 ]; then
+		return 1
+	fi
+	hi=${1%?????}
+	lo=${1#?????}
+	if [ "$hi" -lt 21474 ]; then
+		return 0
+	fi
+	if [ "$hi" -gt 21474 ]; then
+		return 1
+	fi
+	while :; do
+		case "$lo" in
+			0?*) lo=${lo#0} ;;
+			*) break ;;
+		esac
+	done
+	[ "$lo" -le 83647 ]
+}
+
 # 1. Validate PAAB_URL and strip trailing slashes.
 base_url=${PAAB_URL:-}
 while :; do
@@ -59,8 +86,8 @@ case "$PAAB_CURL_TIMEOUT" in
 esac
 
 PAAB_WAKE_COOLDOWN_SECONDS=${PAAB_WAKE_COOLDOWN_SECONDS:-0}
-if ! is_non_neg_int "$PAAB_WAKE_COOLDOWN_SECONDS"; then
-	die "PAAB_WAKE_COOLDOWN_SECONDS must be a non-negative integer: $PAAB_WAKE_COOLDOWN_SECONDS"
+if ! is_non_neg_int32 "$PAAB_WAKE_COOLDOWN_SECONDS"; then
+	die "PAAB_WAKE_COOLDOWN_SECONDS must be an integer between 0 and 2147483647: $PAAB_WAKE_COOLDOWN_SECONDS"
 fi
 
 # 3. Resolve token from PAAB_UNREAD_TOKEN or PAAB_UNREAD_TOKEN_FILE.
@@ -115,6 +142,24 @@ case "$script_path" in
 esac
 script_dir=$(CDPATH= cd -- "$(dirname -- "$script_path")" && pwd)
 PAAB_WAKE_SCRIPT=${PAAB_WAKE_SCRIPT:-"${script_dir}/wake.sh"}
+
+# 4.5. Acquire per-state-file lock so overlapping runs do not double-wake.
+state_dir=$(dirname -- "$PAAB_STATE_FILE")
+mkdir -p -- "$state_dir"
+lock_dir="${PAAB_STATE_FILE}.lock"
+if ! mkdir -- "$lock_dir" 2>/dev/null; then
+	if [ -d "$lock_dir" ]; then
+		exit 0
+	fi
+	die "failed to acquire lock directory: ${lock_dir}"
+fi
+cleanup_lock() {
+	rmdir -- "$lock_dir" 2>/dev/null || true
+}
+trap cleanup_lock EXIT
+trap 'cleanup_lock; trap - INT; kill -INT $$' INT
+trap 'cleanup_lock; trap - TERM; kill -TERM $$' TERM
+trap 'cleanup_lock; trap - HUP; kill -HUP $$' HUP
 
 # 5. Fetch GET /unread, passing the bearer token via stdin (--config -) so it never appears in ps argv.
 escaped_token=$(
@@ -175,7 +220,8 @@ if [ -f "$PAAB_STATE_FILE" ] && [ -r "$PAAB_STATE_FILE" ]; then
 		*' '*)
 			raw_prev=${raw_state%% *}
 			raw_wake=${raw_state#* }
-			if is_non_neg_int "$raw_prev" && is_non_neg_int "$raw_wake"; then
+			if is_non_neg_int "$raw_prev" && is_non_neg_int "$raw_wake" \
+				&& [ "${#raw_prev}" -le 18 ] && [ "${#raw_wake}" -le 18 ]; then
 				if [ "$raw_prev" -gt 0 ] || [ "$raw_wake" -eq 0 ]; then
 					prev=$raw_prev
 					last_wake=$raw_wake
@@ -183,7 +229,7 @@ if [ -f "$PAAB_STATE_FILE" ] && [ -r "$PAAB_STATE_FILE" ]; then
 			fi
 			;;
 		*)
-			if is_non_neg_int "$raw_state"; then
+			if is_non_neg_int "$raw_state" && [ "${#raw_state}" -le 18 ]; then
 				prev=$raw_state
 			fi
 			;;
