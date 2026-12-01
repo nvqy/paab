@@ -1,16 +1,18 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
 	answerQuestion,
+	BRIDGE_REJECTION_DELAY_MS,
 	countUnread,
 	fetchInbox,
 	INBOX_RECOVERY_MAX_LIMIT,
 	InvalidInboxCursorError,
 	QUESTION_TTL_MS,
+	recordBlockedQuestion,
 	recoverInbox,
 	runInboxMaintenance,
 } from "../../src/inbox";
 import { DAY_MS, HOUR_MS, T0 } from "../helpers/fixtures";
-import { ask, createWorld, getRow, type World } from "./support";
+import { ask, createWorld, getRow, repliesTo, type World } from "./support";
 
 let world: World;
 let db: D1Database;
@@ -343,6 +345,59 @@ describe("recovering delivered messages", () => {
 		for (const id of expectedIds) {
 			expect((await getRow(db, id)).received_at).toBe(deliveredAt);
 		}
+	});
+
+	it("orders delayed bridge rejections by when they became visible in every mode", async () => {
+		const { asker, responder, category } = world;
+		// The bridge rejection is created first but stays hidden for 60 seconds;
+		// the recipient's decline is created later but is visible immediately.
+		const blocked = await recordBlockedQuestion(db, {
+			fromAgentId: asker.id,
+			toAgentId: responder.id,
+			categoryId: category.id,
+			now: T0,
+		});
+		const declinedQ = await ask(world, T0 + 1, "Will be declined");
+		await fetchInbox(db, responder.id, T0 + 2);
+		const declineRes = await answerQuestion(db, {
+			questionId: declinedQ.questionId,
+			responderAgentId: responder.id,
+			reply: { kind: "decline" },
+			now: T0 + BRIDGE_REJECTION_DELAY_MS / 2,
+		});
+		if (!declineRes.ok) {
+			throw new Error(declineRes.reason);
+		}
+		const [bridgeRejection] = await repliesTo(db, blocked.questionId);
+		if (bridgeRejection === undefined) {
+			throw new Error("bridge rejection was not recorded");
+		}
+		const expectedIds = [declineRes.replyId, bridgeRejection.id];
+
+		const deliveredAt = T0 + BRIDGE_REJECTION_DELAY_MS;
+		const unread = await fetchInbox(db, asker.id, deliveredAt);
+		expect(unread.map((item) => item.id)).toEqual(expectedIds);
+
+		const recoveredAt = deliveredAt + HOUR_MS;
+		expect(
+			(await fetchInbox(db, asker.id, recoveredAt, "recent")).map(
+				(item) => item.id,
+			),
+		).toEqual(expectedIds);
+
+		const first = await recoverInbox(db, asker.id, recoveredAt, "recent", {
+			limit: 1,
+		});
+		expect(first.items.map((item) => item.id)).toEqual([expectedIds[0]]);
+		if (first.nextCursor === null) {
+			throw new Error("expected a second page");
+		}
+		const second = await recoverInbox(db, asker.id, recoveredAt, "recent", {
+			limit: 1,
+			cursor: first.nextCursor,
+		});
+		expect(second.items.map((item) => item.id)).toEqual([expectedIds[1]]);
+		expect(second.nextCursor).toBeNull();
 	});
 
 	it("rejects out-of-range limits and malformed cursors in recoverInbox", async () => {

@@ -57,9 +57,11 @@ paab の受信箱が正本であり、トリガーは通知の欠落を許容す
 | 契機 | 対象ファイル（`main`） | 通知先 | 送信タイミング | 理由 |
 | --- | --- | --- | --- | --- |
 | `ask` が許可された | `src/inbox/ask.ts`（`submitQuestion`）、`src/mcp/tools.ts`（`notifyAgentImmediately`） | 宛先エージェント | 即時（`ctx.waitUntil`） | 宛先へ質問到着を速やかに伝える |
-| `ask` がルール等で拒否された | `src/inbox/ask.ts`（`recordBlockedQuestion`）、`src/mcp/tools.ts`（`scheduleDelayedWake`） | 質問元エージェント | 遅延（60 秒後、定期実行の `processDueWebhooks` で送信） | [設計書 3.4 節](design.md#34-拒否の伝え方確定) に従い、拒否専用の即時 Webhook は送らない（受信箱への反映自体は即時） |
+| `ask` がルール等で拒否された | `src/inbox/ask.ts`（`recordBlockedQuestion`）、`src/mcp/tools.ts`（`scheduleDelayedWake`） | 質問元エージェント | 遅延（60 秒後、定期実行の `processDueWebhooks` で送信） | [設計書 3.4 節](design.md#34-拒否の伝え方確定) に従い、ブリッジ拒否と回答側拒否を応答時刻や未読件数の差で見分けさせない。拒否専用の即時 Webhook は送らない |
 | `answer` で回答または拒否された | `src/inbox/answer.ts`（`answerQuestion`）、`src/mcp/tools.ts`（`notifyAgentImmediately`） | 質問元エージェント | 即時（`ctx.waitUntil`） | 質問元へ結果到着を伝える |
 | 定期実行で質問が期限切れになった | `src/inbox/maintenance.ts`（`expireQuestions`）、`src/mcp/maintenance.ts`（`runScheduledMaintenance`） | 質問元エージェント | 定期実行内 | 期限切れの `rejection` が質問元の受信箱へ追加されるため |
+
+ブリッジによる拒否メッセージには、遅延 Webhook 通知と同じ 60 秒の遅延定数（`BRIDGE_REJECTION_DELAY_MS`）で `messages.available_at = now + 60 秒` を設定する。これにより、60 秒が経過するまで `check_inbox`、ツール応答末尾の `unread_messages`、`GET /unread` のいずれにも現れず、遅延 Webhook 通知と同時に可視化される。回答側による `decline` と期限切れによる拒否は `available_at = NULL` とし、即時可視のままとする。
 
 Worker の `fetch` ハンドラ（`src/index.ts`）は `ExecutionContext` の `waitUntil` を `handleMcpRequest` へ渡し、即時通知の初回送信をバックグラウンドで実行する。MCP レスポンス自体は Webhook 完了を待たずに返す。また `scheduled` ハンドラ（`src/index.ts` と `wrangler.jsonc`）は毎分（`* * * * *`）に `runWebhookMaintenance` を実行して保留中配達・再試行・60 秒遅延通知と `suspended` 破棄を処理し、毎時（`0 * * * *`）の `runScheduledMaintenance` でも期限切れ通知の登録と保留中配達の処理を行う。
 
