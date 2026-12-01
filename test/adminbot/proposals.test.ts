@@ -1625,4 +1625,50 @@ describe("proposal concurrency, atomicity, and 1-click undo", () => {
 			expect(botLogs).toHaveLength(0);
 		}
 	});
+
+	it("rejects createProposal after clearAdminBot and after clear + re-designate with a revoked admin token", async () => {
+		const issuedBeforeClear = await issueAdminBotToken(db, {
+			agentId: muse.id,
+			actor: OWNER,
+			now: T0 + 1,
+		});
+		expect(issuedBeforeClear.ok).toBe(true);
+		if (!issuedBeforeClear.ok) return;
+		const oldTokenId = issuedBeforeClear.data.tokenId;
+
+		await clearAdminBot(db, { actor: OWNER, now: T0 + 2 });
+
+		// Late createProposal while undesignated must fail and insert 0 rows.
+		const whileCleared = await createProposal(db, {
+			proposerAgentId: muse.id,
+			payload: { kind: "create_category", name: "late-after-clear" },
+			reason: "Late request after clear",
+			now: T0 + 3,
+		});
+		expect(whileCleared).toMatchObject({ ok: false, code: "not_admin_bot" });
+		expect(await listProposals(db, { now: T0 + 3 })).toEqual([]);
+
+		// Re-designate muse (new term) and issue a fresh token.
+		await designateAdminBot(db, {
+			agentId: muse.id,
+			actor: OWNER,
+			now: T0 + 4,
+		});
+		await issueAdminBotToken(db, {
+			agentId: muse.id,
+			actor: OWNER,
+			now: T0 + 5,
+		});
+
+		// Late createProposal carrying the revoked adminTokenId from the previous term must fail.
+		const withOldToken = await createProposal(db, {
+			proposerAgentId: muse.id,
+			adminTokenId: oldTokenId,
+			payload: { kind: "create_category", name: "late-with-old-token" },
+			reason: "Late request with revoked token from previous term",
+			now: T0 + 6,
+		});
+		expect(withOldToken).toMatchObject({ ok: false, code: "not_admin_bot" });
+		expect(await listProposals(db, { now: T0 + 6 })).toEqual([]);
+	});
 });

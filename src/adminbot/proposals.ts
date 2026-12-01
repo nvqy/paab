@@ -68,6 +68,7 @@ export type ProposalResult<T> = { ok: true; data: T } | ProposalFailure;
 
 export interface CreateProposalInput {
 	proposerAgentId: string;
+	adminTokenId?: string;
 	payload: ProposalPayload;
 	reason: string;
 	now: UnixMillis;
@@ -304,16 +305,25 @@ export async function createProposal(
 		changeLogId: null,
 	};
 
+	const adminTokenId = input.adminTokenId ?? null;
 	const insertResult = await db
 		.prepare(
 			`INSERT INTO proposals
 				(id, kind, proposer_agent_id, payload_json, reason, status,
 				created_at, expires_at, resolved_at, resolved_by, change_log_id)
-			SELECT ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL
-			WHERE (
+			SELECT ?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, NULL, NULL, NULL
+			WHERE EXISTS (
+				SELECT 1 FROM admin_bot_config
+				WHERE id = 1 AND agent_id = ?3
+			)
+			AND (?10 IS NULL OR EXISTS (
+				SELECT 1 FROM tokens
+				WHERE id = ?10 AND agent_id = ?3 AND purpose = 'admin' AND revoked_at IS NULL
+			))
+			AND (
 				SELECT COUNT(*) FROM proposals
-				WHERE status = 'pending' AND expires_at > ?
-			) < ?`,
+				WHERE status = 'pending' AND expires_at > ?8
+			) < ?9`,
 		)
 		.bind(
 			proposal.id,
@@ -325,9 +335,30 @@ export async function createProposal(
 			proposal.expiresAt,
 			input.now,
 			MAX_PENDING_PROPOSALS,
+			adminTokenId,
 		)
 		.run();
 	if ((insertResult.meta.changes ?? 0) === 0) {
+		const authCheck = await db
+			.prepare(
+				`SELECT
+					EXISTS (
+						SELECT 1 FROM admin_bot_config
+						WHERE id = 1 AND agent_id = ?1
+					) AS is_admin_bot,
+					(?2 IS NULL OR EXISTS (
+						SELECT 1 FROM tokens
+						WHERE id = ?2 AND agent_id = ?1 AND purpose = 'admin' AND revoked_at IS NULL
+					)) AS token_active`,
+			)
+			.bind(proposerId, adminTokenId)
+			.first<{ is_admin_bot: number; token_active: number }>();
+		if (authCheck?.is_admin_bot !== 1 || authCheck?.token_active !== 1) {
+			return fail(
+				"not_admin_bot",
+				"現在管理者ボットに指名されていないか、認証トークンが失効しているため提案を作成できません",
+			);
+		}
 		return fail(
 			"pending_limit_reached",
 			`保留中の提案数が上限（${MAX_PENDING_PROPOSALS} 件）に達しているため、新しい提案を作成できません`,

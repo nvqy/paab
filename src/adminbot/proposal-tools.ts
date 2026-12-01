@@ -280,6 +280,7 @@ async function submitProposal(
 ): Promise<AdminToolOutput> {
 	const result = await createProposal(ctx.db, {
 		proposerAgentId: ctx.agent.id,
+		adminTokenId: ctx.tokenId,
 		payload,
 		reason,
 		now: ctx.now,

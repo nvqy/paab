@@ -14,8 +14,9 @@ import {
 	clearAdminBot,
 	createProposal,
 	designateAdminBot,
+	PROPOSAL_TTL_MS,
 } from "../../../src/adminbot";
-import { type AgentRow, agentFromRow } from "../../../src/db";
+import { type AgentRow, agentFromRow, newId } from "../../../src/db";
 import type { Agent, Category } from "../../../src/types";
 import { handleAdminRequest, type UiEnv } from "../../../src/ui";
 import { createTestDb } from "../../helpers/db";
@@ -557,20 +558,40 @@ describe("POST /admin/proposals/:id/approve and /reject", () => {
 	});
 
 	it("returns 409 with a clear error banner when approving a pending proposal whose proposer is no longer the designated admin bot", async () => {
-		// Simulate a race where an in-flight proposal landed after clearAdminBot.
 		await clearAdminBot(db, { actor: OWNER, now: T0 + 5 });
-		const racedProposal = await createProposal(db, {
+		// Direct createProposal after clearAdminBot is now rejected at INSERT time.
+		const blockedProposal = await createProposal(db, {
 			proposerAgentId: muse.id,
 			payload: { kind: "create_category", name: "raced-removed-bot-cat" },
 			reason: "Arrived after clear",
 			now: T0 + 6,
 		});
-		expect(racedProposal.ok).toBe(true);
-		if (!racedProposal.ok) return;
+		expect(blockedProposal).toMatchObject({ ok: false, code: "not_admin_bot" });
+
+		// Seed a pre-fix leftover pending proposal row to verify defense-in-depth 409 in UI.
+		const leftoverId = newId();
+		await db
+			.prepare(
+				`INSERT INTO proposals
+					(id, kind, proposer_agent_id, payload_json, reason, status,
+					created_at, expires_at, resolved_at, resolved_by, change_log_id)
+				VALUES (?, 'create_category', ?, ?, 'Pre-fix leftover pending proposal', 'pending', ?, ?, NULL, NULL, NULL)`,
+			)
+			.bind(
+				leftoverId,
+				muse.id,
+				JSON.stringify({
+					kind: "create_category",
+					name: "raced-removed-bot-cat",
+				}),
+				T0 + 6,
+				T0 + 6 + PROPOSAL_TTL_MS,
+			)
+			.run();
 
 		const { session } = await openProposalsSession(T0 + 10);
 		const approveRes = await adminPost(
-			`/admin/proposals/${encodeURIComponent(racedProposal.data.proposal.id)}/approve`,
+			`/admin/proposals/${encodeURIComponent(leftoverId)}/approve`,
 			session,
 			{},
 			T0 + 11,
@@ -588,7 +609,7 @@ describe("POST /admin/proposals/:id/approve and /reject", () => {
 
 		// Owner can still dismiss the leftover proposal cleanly via reject.
 		const rejectRes = await adminPost(
-			`/admin/proposals/${encodeURIComponent(racedProposal.data.proposal.id)}/reject`,
+			`/admin/proposals/${encodeURIComponent(leftoverId)}/reject`,
 			session,
 			{},
 			T0 + 12,

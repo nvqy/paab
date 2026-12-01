@@ -8,7 +8,6 @@ import {
 } from "../admin";
 import {
 	fail as adminFail,
-	runWithChangeLog,
 	type ValidatedContext,
 	validateContext,
 	validateId,
@@ -43,7 +42,7 @@ export type SuperadminState =
 	| { kind: "active"; until: UnixMillis; remainingMs: number }
 	| { kind: "expired"; expiredAt: UnixMillis };
 
-export type AdminBotErrorCode = AdminErrorCode | "not_admin_bot";
+export type AdminBotErrorCode = AdminErrorCode | "not_admin_bot" | "conflict";
 
 export interface AdminBotFailure {
 	ok: false;
@@ -174,11 +173,14 @@ export async function getAdminBotConfig(
 	return row !== null ? adminBotConfigFromRow(row) : { ...DEFAULT_CONFIG };
 }
 
+const CONFIG_CONFLICT_MESSAGE =
+	"管理者ボットの設定が同時に変更されたため処理を中止しました。画面を再読み込みしてやり直してください";
+
 /**
  * Designates an existing agent as the single administrator bot, atomically
- * revoking active `admin` tokens of previous/other agents, rejecting pending
- * proposals from other agents, resetting optional permission switches, and
- * logging `admin_bot_designated` to `change_log`.
+ * revoking active `admin` tokens of previous/other agents, rejecting all active
+ * pending proposals when designation changes, resetting optional permission
+ * switches, and logging `admin_bot_designated` to `change_log`.
  */
 export async function designateAdminBot(
 	db: D1Database,
@@ -226,47 +228,158 @@ export async function designateAdminBot(
 		updatedAt: ctx.value.now,
 	};
 
-	const changeId = await runWithChangeLog(
-		db,
-		[
-			db
-				.prepare(
-					`UPDATE tokens SET revoked_at = ?
-					WHERE purpose = 'admin' AND revoked_at IS NULL AND agent_id <> ?`,
-				)
-				.bind(ctx.value.now, agent.id),
-			db
-				.prepare(
-					`UPDATE proposals
-					SET status = 'rejected', resolved_at = ?1, resolved_by = ?2
-					WHERE status = 'pending' AND expires_at > ?1 AND proposer_agent_id <> ?3`,
-				)
-				.bind(ctx.value.now, ctx.value.actorId, agent.id),
-			db
-				.prepare(
-					`INSERT INTO admin_bot_config (id, agent_id, read_bodies, superadmin_until, updated_at)
-					VALUES (1, ?, 0, NULL, ?)
-					ON CONFLICT (id) DO UPDATE SET
-						agent_id = excluded.agent_id,
-						read_bodies = 0,
-						superadmin_until = NULL,
-						updated_at = excluded.updated_at`,
-				)
-				.bind(agent.id, ctx.value.now),
-		],
-		{
-			occurredAt: ctx.value.now,
-			actorType: ctx.value.actorType,
-			actorId: ctx.value.actorId,
-			approverId: ctx.value.approverId,
-			action: "admin_bot_designated",
-			targetType: "admin_bot",
-			targetId: agent.id,
-			beforeJson: JSON.stringify(current),
-			afterJson: JSON.stringify(next),
-			revertedAt: null,
-		},
-	);
+	const beforeJson = JSON.stringify(current);
+	const afterJson = JSON.stringify(next);
+	const currentReadBodies = current.readBodies ? 1 : 0;
+
+	const statements =
+		configRow === null
+			? [
+					db
+						.prepare(
+							`UPDATE tokens SET revoked_at = ?1
+							WHERE purpose = 'admin' AND revoked_at IS NULL AND agent_id <> ?2
+								AND NOT EXISTS (SELECT 1 FROM admin_bot_config WHERE id = 1)`,
+						)
+						.bind(ctx.value.now, agent.id),
+					db
+						.prepare(
+							`UPDATE proposals
+							SET status = 'rejected', resolved_at = ?1, resolved_by = ?2
+							WHERE status = 'pending' AND expires_at > ?1
+								AND NOT EXISTS (SELECT 1 FROM admin_bot_config WHERE id = 1)`,
+						)
+						.bind(ctx.value.now, ctx.value.actorId),
+					db
+						.prepare(
+							`INSERT INTO change_log
+								(occurred_at, actor_type, actor_id, approver_id, action, target_type, target_id, before_json, after_json, reverted_at)
+							SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL
+							WHERE NOT EXISTS (SELECT 1 FROM admin_bot_config WHERE id = 1)`,
+						)
+						.bind(
+							ctx.value.now,
+							ctx.value.actorType,
+							ctx.value.actorId,
+							ctx.value.approverId,
+							"admin_bot_designated",
+							"admin_bot",
+							agent.id,
+							beforeJson,
+							afterJson,
+						),
+					db
+						.prepare(
+							`INSERT OR IGNORE INTO admin_bot_config (id, agent_id, read_bodies, superadmin_until, updated_at)
+							VALUES (1, ?1, 0, NULL, ?2)`,
+						)
+						.bind(agent.id, ctx.value.now),
+				]
+			: [
+					db
+						.prepare(
+							`UPDATE tokens SET revoked_at = ?1
+							WHERE purpose = 'admin' AND revoked_at IS NULL AND agent_id <> ?2
+								AND EXISTS (
+									SELECT 1 FROM admin_bot_config
+									WHERE id = 1
+										AND agent_id IS ?3
+										AND read_bodies = ?4
+										AND superadmin_until IS ?5
+										AND updated_at = ?6
+								)`,
+						)
+						.bind(
+							ctx.value.now,
+							agent.id,
+							current.agentId,
+							currentReadBodies,
+							current.superadminUntil,
+							current.updatedAt,
+						),
+					db
+						.prepare(
+							`UPDATE proposals
+							SET status = 'rejected', resolved_at = ?1, resolved_by = ?2
+							WHERE status = 'pending' AND expires_at > ?1
+								AND EXISTS (
+									SELECT 1 FROM admin_bot_config
+									WHERE id = 1
+										AND agent_id IS ?3
+										AND read_bodies = ?4
+										AND superadmin_until IS ?5
+										AND updated_at = ?6
+								)`,
+						)
+						.bind(
+							ctx.value.now,
+							ctx.value.actorId,
+							current.agentId,
+							currentReadBodies,
+							current.superadminUntil,
+							current.updatedAt,
+						),
+					db
+						.prepare(
+							`INSERT INTO change_log
+								(occurred_at, actor_type, actor_id, approver_id, action, target_type, target_id, before_json, after_json, reverted_at)
+							SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL
+							WHERE EXISTS (
+								SELECT 1 FROM admin_bot_config
+								WHERE id = 1
+									AND agent_id IS ?10
+									AND read_bodies = ?11
+									AND superadmin_until IS ?12
+									AND updated_at = ?13
+							)`,
+						)
+						.bind(
+							ctx.value.now,
+							ctx.value.actorType,
+							ctx.value.actorId,
+							ctx.value.approverId,
+							"admin_bot_designated",
+							"admin_bot",
+							agent.id,
+							beforeJson,
+							afterJson,
+							current.agentId,
+							currentReadBodies,
+							current.superadminUntil,
+							current.updatedAt,
+						),
+					db
+						.prepare(
+							`UPDATE admin_bot_config
+							SET agent_id = ?1, read_bodies = 0, superadmin_until = NULL, updated_at = ?2
+							WHERE id = 1
+								AND agent_id IS ?3
+								AND read_bodies = ?4
+								AND superadmin_until IS ?5
+								AND updated_at = ?6`,
+						)
+						.bind(
+							agent.id,
+							ctx.value.now,
+							current.agentId,
+							currentReadBodies,
+							current.superadminUntil,
+							current.updatedAt,
+						),
+				];
+
+	const [, , changeLogRes, configUpdateRes] = await db.batch(statements);
+	if ((configUpdateRes?.meta.changes ?? 0) === 0) {
+		return fail("conflict", CONFIG_CONFLICT_MESSAGE);
+	}
+	const changeId = Number(changeLogRes?.meta.last_row_id);
+	if (
+		(changeLogRes?.meta.changes ?? 0) !== 1 ||
+		!Number.isSafeInteger(changeId) ||
+		changeId <= 0
+	) {
+		throw new Error("designateAdminBot batch did not complete atomically");
+	}
 
 	return {
 		ok: true,
@@ -309,43 +422,109 @@ export async function clearAdminBot(
 		updatedAt: ctx.value.now,
 	};
 
-	const changeId = await runWithChangeLog(
-		db,
-		[
-			db
-				.prepare(
-					`UPDATE tokens SET revoked_at = ?
-					WHERE purpose = 'admin' AND revoked_at IS NULL`,
-				)
-				.bind(ctx.value.now),
-			db
-				.prepare(
-					`UPDATE proposals
-					SET status = 'rejected', resolved_at = ?1, resolved_by = ?2
-					WHERE status = 'pending' AND expires_at > ?1`,
-				)
-				.bind(ctx.value.now, ctx.value.actorId),
-			db
-				.prepare(
-					`UPDATE admin_bot_config
-					SET agent_id = NULL, read_bodies = 0, superadmin_until = NULL, updated_at = ?
-					WHERE id = 1`,
-				)
-				.bind(ctx.value.now),
-		],
-		{
-			occurredAt: ctx.value.now,
-			actorType: ctx.value.actorType,
-			actorId: ctx.value.actorId,
-			approverId: ctx.value.approverId,
-			action: "admin_bot_cleared",
-			targetType: "admin_bot",
-			targetId: previousAgentId,
-			beforeJson: JSON.stringify(current),
-			afterJson: JSON.stringify(next),
-			revertedAt: null,
-		},
-	);
+	const currentReadBodies = current.readBodies ? 1 : 0;
+	const [, , changeLogRes, configUpdateRes] = await db.batch([
+		db
+			.prepare(
+				`UPDATE tokens SET revoked_at = ?1
+				WHERE purpose = 'admin' AND revoked_at IS NULL
+					AND EXISTS (
+						SELECT 1 FROM admin_bot_config
+						WHERE id = 1
+							AND agent_id = ?2
+							AND read_bodies = ?3
+							AND superadmin_until IS ?4
+							AND updated_at = ?5
+					)`,
+			)
+			.bind(
+				ctx.value.now,
+				previousAgentId,
+				currentReadBodies,
+				current.superadminUntil,
+				current.updatedAt,
+			),
+		db
+			.prepare(
+				`UPDATE proposals
+				SET status = 'rejected', resolved_at = ?1, resolved_by = ?2
+				WHERE status = 'pending' AND expires_at > ?1
+					AND EXISTS (
+						SELECT 1 FROM admin_bot_config
+						WHERE id = 1
+							AND agent_id = ?3
+							AND read_bodies = ?4
+							AND superadmin_until IS ?5
+							AND updated_at = ?6
+					)`,
+			)
+			.bind(
+				ctx.value.now,
+				ctx.value.actorId,
+				previousAgentId,
+				currentReadBodies,
+				current.superadminUntil,
+				current.updatedAt,
+			),
+		db
+			.prepare(
+				`INSERT INTO change_log
+					(occurred_at, actor_type, actor_id, approver_id, action, target_type, target_id, before_json, after_json, reverted_at)
+				SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL
+				WHERE EXISTS (
+					SELECT 1 FROM admin_bot_config
+					WHERE id = 1
+						AND agent_id = ?10
+						AND read_bodies = ?11
+						AND superadmin_until IS ?12
+						AND updated_at = ?13
+				)`,
+			)
+			.bind(
+				ctx.value.now,
+				ctx.value.actorType,
+				ctx.value.actorId,
+				ctx.value.approverId,
+				"admin_bot_cleared",
+				"admin_bot",
+				previousAgentId,
+				JSON.stringify(current),
+				JSON.stringify(next),
+				previousAgentId,
+				currentReadBodies,
+				current.superadminUntil,
+				current.updatedAt,
+			),
+		db
+			.prepare(
+				`UPDATE admin_bot_config
+				SET agent_id = NULL, read_bodies = 0, superadmin_until = NULL, updated_at = ?1
+				WHERE id = 1
+					AND agent_id = ?2
+					AND read_bodies = ?3
+					AND superadmin_until IS ?4
+					AND updated_at = ?5`,
+			)
+			.bind(
+				ctx.value.now,
+				previousAgentId,
+				currentReadBodies,
+				current.superadminUntil,
+				current.updatedAt,
+			),
+	]);
+
+	if ((configUpdateRes?.meta.changes ?? 0) === 0) {
+		return fail("conflict", CONFIG_CONFLICT_MESSAGE);
+	}
+	const changeId = Number(changeLogRes?.meta.last_row_id);
+	if (
+		(changeLogRes?.meta.changes ?? 0) !== 1 ||
+		!Number.isSafeInteger(changeId) ||
+		changeId <= 0
+	) {
+		throw new Error("clearAdminBot batch did not complete atomically");
+	}
 
 	return {
 		ok: true,

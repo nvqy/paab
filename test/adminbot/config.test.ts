@@ -693,4 +693,161 @@ describe("admin bot designation changes and pending proposals", () => {
 			resolvedBy: null,
 		});
 	});
+
+	it("rejects stale pending proposals belonging to a re-designated bot when designation actually changes", async () => {
+		await designateAdminBot(db, { agentId: muse.id, actor: OWNER, now: T0 });
+		await clearAdminBot(db, { actor: OWNER, now: T0 + 1 });
+
+		// Simulate a leftover or pre-fix pending proposal from muse while undesignated.
+		const staleId = newId();
+		await db
+			.prepare(
+				`INSERT INTO proposals
+					(id, kind, proposer_agent_id, payload_json, reason, status,
+					created_at, expires_at, resolved_at, resolved_by, change_log_id)
+				VALUES (?, 'create_category', ?, ?, 'stale from previous term', 'pending', ?, ?, NULL, NULL, NULL)`,
+			)
+			.bind(
+				staleId,
+				muse.id,
+				JSON.stringify({ kind: "create_category", name: "stale-muse-cat" }),
+				T0 + 2,
+				T0 + 2 + PROPOSAL_TTL_MS,
+			)
+			.run();
+
+		// Re-designating muse (NULL -> muse) must reject muse's stale pending proposal.
+		const redesignated = await designateAdminBot(db, {
+			agentId: muse.id,
+			actor: OWNER,
+			now: T0 + 10,
+		});
+		expect(redesignated.ok && redesignated.data.changed).toBe(true);
+		expect(await loadProposal(staleId)).toMatchObject({
+			status: "rejected",
+			resolvedAt: T0 + 10,
+			resolvedBy: OWNER.actorId,
+			changeLogId: null,
+		});
+		expect(
+			await approveProposal(db, {
+				proposalId: staleId,
+				approverId: OWNER.actorId,
+				now: T0 + 11,
+			}),
+		).toMatchObject({ ok: false, code: "already_resolved" });
+	});
+});
+
+describe("concurrent designation changes during clearAdminBot and designateAdminBot", () => {
+	it("aborts clearAdminBot with conflict when another caller switches designation concurrently", async () => {
+		await designateAdminBot(db, { agentId: muse.id, actor: OWNER, now: T0 });
+
+		let grokProposalId = "";
+		let logsAfterSwitch = 0;
+		const racedDb = interceptFirstBatch(db, async () => {
+			const switched = await designateAdminBot(db, {
+				agentId: grok.id,
+				actor: OWNER,
+				now: T0 + 5,
+			});
+			expect(switched.ok && switched.data.changed).toBe(true);
+			const pGrok = await createProposal(db, {
+				proposerAgentId: grok.id,
+				payload: { kind: "create_category", name: "grok-concurrent" },
+				reason: "Grok proposal created after switch",
+				now: T0 + 6,
+			});
+			expect(pGrok.ok).toBe(true);
+			if (!pGrok.ok) return;
+			grokProposalId = pGrok.data.proposal.id;
+			logsAfterSwitch = (await queryChangeLog(db)).length;
+		});
+
+		const res = await clearAdminBot(racedDb, {
+			actor: OWNER,
+			now: T0 + 10,
+		});
+		expect(res).toMatchObject({ ok: false, code: "conflict" });
+		expect(await getAdminBotConfig(db)).toEqual({
+			agentId: grok.id,
+			readBodies: false,
+			superadminUntil: null,
+			updatedAt: T0 + 5,
+		});
+		const row = await db
+			.prepare("SELECT * FROM proposals WHERE id = ?")
+			.bind(grokProposalId)
+			.first<ProposalRow>();
+		expect(row).not.toBeNull();
+		expect(proposalFromRow(row as ProposalRow).status).toBe("pending");
+
+		const logs = await queryChangeLog(db);
+		expect(logs).toHaveLength(logsAfterSwitch);
+		expect(
+			logs.filter((entry) => entry.action === "admin_bot_cleared"),
+		).toHaveLength(0);
+	});
+
+	it("aborts designateAdminBot with conflict when another caller switches designation concurrently", async () => {
+		await designateAdminBot(db, { agentId: muse.id, actor: OWNER, now: T0 });
+		const carol = await seedAgent(db, { name: "carol" });
+
+		let grokProposalId = "";
+		let logsAfterSwitch = 0;
+		let batchCount = 0;
+		const racedDb = new Proxy(db, {
+			get(target, prop) {
+				if (prop === "batch") {
+					return async <T = unknown>(
+						statements: D1PreparedStatement[],
+					): Promise<D1Result<T>[]> => {
+						batchCount += 1;
+						if (batchCount === 2) {
+							const switched = await designateAdminBot(db, {
+								agentId: grok.id,
+								actor: OWNER,
+								now: T0 + 5,
+							});
+							expect(switched.ok && switched.data.changed).toBe(true);
+							const pGrok = await createProposal(db, {
+								proposerAgentId: grok.id,
+								payload: { kind: "create_category", name: "grok-concurrent-2" },
+								reason: "Grok proposal created during designate race",
+								now: T0 + 6,
+							});
+							expect(pGrok.ok).toBe(true);
+							if (pGrok.ok) {
+								grokProposalId = pGrok.data.proposal.id;
+							}
+							logsAfterSwitch = (await queryChangeLog(db)).length;
+						}
+						return target.batch<T>(statements);
+					};
+				}
+				const value = Reflect.get(target, prop, target);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		});
+
+		const res = await designateAdminBot(racedDb, {
+			agentId: carol.id,
+			actor: OWNER,
+			now: T0 + 10,
+		});
+		expect(res).toMatchObject({ ok: false, code: "conflict" });
+		expect(await getAdminBotConfig(db)).toEqual({
+			agentId: grok.id,
+			readBodies: false,
+			superadminUntil: null,
+			updatedAt: T0 + 5,
+		});
+		const row = await db
+			.prepare("SELECT * FROM proposals WHERE id = ?")
+			.bind(grokProposalId)
+			.first<ProposalRow>();
+		expect(row).not.toBeNull();
+		expect(proposalFromRow(row as ProposalRow).status).toBe("pending");
+		expect(await queryChangeLog(db)).toHaveLength(logsAfterSwitch);
+	});
 });

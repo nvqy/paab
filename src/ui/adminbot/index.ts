@@ -42,6 +42,7 @@ function statusForError(code: AdminBotErrorCode): 400 | 404 | 409 {
 		case "not_found":
 			return 404;
 		case "not_admin_bot":
+		case "conflict":
 			return 409;
 		case "invalid_name":
 		case "invalid_description":
