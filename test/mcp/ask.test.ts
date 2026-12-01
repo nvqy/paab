@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { queryAuditLog } from "../../src/audit";
+import { BRIDGE_REJECTION_DELAY_MS } from "../../src/inbox";
 import { ANSWER_MAX_LENGTH, QUESTION_MAX_LENGTH } from "../../src/mcp";
+import { T0 } from "../helpers/fixtures";
 import {
 	askBob,
 	call,
@@ -116,6 +118,7 @@ describe("ask", () => {
 		);
 		for (const res of concurrentResults) {
 			expect(res.isError).toBe(false);
+			expect(unreadCount(res.text)).toBe(0);
 		}
 		const concurrentIds = concurrentResults.map((res) =>
 			questionIdOf(res.text),
@@ -141,11 +144,26 @@ describe("ask", () => {
 		const bobInbox = await call(bob, "check_inbox");
 		expect(bobInbox.text).toContain("messages: 2");
 
-		const aliceInbox = await call(alice, "check_inbox");
+		const aliceImmediateInbox = await call(alice, "check_inbox");
+		expect(aliceImmediateInbox.text).toContain("no new messages");
+		expect(unreadCount(aliceImmediateInbox.text)).toBe(0);
+
+		const aliceBeforeDelay = await connect(world.alice.token, {
+			now: T0 + BRIDGE_REJECTION_DELAY_MS - 1,
+		});
+		const beforeDelayInbox = await call(aliceBeforeDelay, "check_inbox");
+		expect(beforeDelayInbox.text).toContain("no new messages");
+		expect(unreadCount(beforeDelayInbox.text)).toBe(0);
+
+		const aliceAfterDelay = await connect(world.alice.token, {
+			now: T0 + BRIDGE_REJECTION_DELAY_MS,
+		});
+		const aliceInbox = await call(aliceAfterDelay, "check_inbox");
 		expect(aliceInbox.text).toContain("messages: 4");
 		for (const row of blocked) {
 			expect(aliceInbox.text).toContain(`question_id: ${row.id}`);
 		}
+		expect(unreadCount(aliceInbox.text)).toBe(0);
 
 		const audits = await queryAuditLog(world.db);
 		const concurrentAudits = audits.filter(
@@ -186,6 +204,7 @@ describe("ask", () => {
 		);
 		for (const res of results) {
 			expect(res.isError).toBe(false);
+			expect(unreadCount(res.text)).toBe(0);
 		}
 		const ids = results.map((res) => questionIdOf(res.text));
 
@@ -205,11 +224,26 @@ describe("ask", () => {
 		const bobInbox = await call(bob, "check_inbox");
 		expect(bobInbox.text).toContain("no new messages");
 
-		const aliceInbox = await call(alice, "check_inbox");
+		const aliceImmediateInbox = await call(alice, "check_inbox");
+		expect(aliceImmediateInbox.text).toContain("no new messages");
+		expect(unreadCount(aliceImmediateInbox.text)).toBe(0);
+
+		const aliceBeforeDelay = await connect(world.alice.token, {
+			now: T0 + BRIDGE_REJECTION_DELAY_MS - 1,
+		});
+		const beforeDelayInbox = await call(aliceBeforeDelay, "check_inbox");
+		expect(beforeDelayInbox.text).toContain("no new messages");
+		expect(unreadCount(beforeDelayInbox.text)).toBe(0);
+
+		const aliceAfterDelay = await connect(world.alice.token, {
+			now: T0 + BRIDGE_REJECTION_DELAY_MS,
+		});
+		const aliceInbox = await call(aliceAfterDelay, "check_inbox");
 		expect(aliceInbox.text).toContain("messages: 3");
 		for (const id of ids) {
 			expect(aliceInbox.text).toContain(`question_id: ${id}`);
 		}
+		expect(unreadCount(aliceInbox.text)).toBe(0);
 
 		const audits = await queryAuditLog(world.db);
 		expect(audits).toHaveLength(3);

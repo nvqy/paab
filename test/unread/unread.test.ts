@@ -304,6 +304,7 @@ describe("GET /unread", () => {
 			body: "Will you decline?",
 			now: atBoundary,
 		});
+		if (!accepted.ok) throw new Error(accepted.reason);
 		const declined = await answerQuestion(db, {
 			questionId: accepted.questionId,
 			responderAgentId: bob.id,
