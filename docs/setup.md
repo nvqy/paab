@@ -404,7 +404,7 @@ Cloudflare Access（ローカル開発では `ADMIN_DEV_USER`）を設定した�
 1. **送信仕様と不変条件**
    - 送信ボディは常に固定 JSON `{"event":"inbox_wake"}` のみ（`Content-Type: application/json`）。質問文・回答文・送信元名・カテゴリ・メッセージ ID は一切含めない。レシーバ側は起動後に `check_inbox` を呼んで新着を受け取る。
    - 宛先が `suspended` 状態のときは送信せず、保留中の配達レコードも破棄する。同一エージェントへの連続新着は保留中 1 件へ集約（coalesce）する。
-   - 発火契機は 4 箇所：`ask` 許可時（宛先へ `ctx.waitUntil` で即時送信）、`ask` 拒否時（質問元へ 60 秒遅延で送信。拒否専用の即時 Webhook は送らないが、受信箱への反映自体は即時）、`answer` で回答・拒否時（質問元へ即時送信）、定期実行での質問期限切れ時（質問元へ定期実行内で送信）。
+   - 発火契機は 4 箇所：`ask` 許可時（宛先へ `ctx.waitUntil` で即時送信）、`ask` 拒否時（質問元へ 60 秒遅延で送信。拒否専用の即時 Webhook は送らず、拒否メッセージも同じ 60 秒が経つまで受信箱に現れない）、`answer` で回答・拒否時（質問元へ即時送信）、定期実行での質問期限切れ時（質問元へ定期実行内で送信）。
    - **SSRF 防御**: `https://` のみ許可（ローカル試験で `WEBHOOK_ALLOW_INSECURE_LOCALHOST="true"` を設定した場合のみ `http://localhost`・`http://127.0.0.1`・`http://[::1]` を例外許可）、URL 最大 2048 文字、ユーザー名・パスワード付き URL 拒否、`localhost`・`*.localhost`・`*.local`・`*.internal`・`*.home.arpa`・単一ラベルホスト名拒否、プライベート・ループバック・リンクローカル・CGNAT・文書用・マルチキャスト・予約済み IPv4 / IPv6 および IPv4 射影 IPv6（`::ffff:...`）拒否、`redirect: "manual"` による 3xx リダイレクト拒否、5 秒タイムアウトを適用する。
    - **再試行方針**: 失敗時（3xx・4xx・5xx・ネットワークエラー・タイムアウト）は初回を含め最大 3 回（初回失敗後は 60 秒、次の失敗後は 300 秒待って計 2 回再試行）まで試す。3 回失敗すると状態を `abandoned` にして監査ログへ `webhook_abandoned`（理由 `webhook_delivery_failed`）を記録する。送信失敗してもメッセージ本体は D1 の受信箱にそのまま残り、`check_inbox` で受け取れる（`GET /unread` は件数のみ返す）。エラー記録や監査ログ・`change_log` にはシークレットを含めない。
 
