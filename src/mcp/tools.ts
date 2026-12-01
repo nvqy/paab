@@ -10,8 +10,13 @@ import {
 	type AnswerQuestionInput,
 	answerQuestion,
 	fetchInbox,
+	INBOX_FETCH_MODES,
+	INBOX_RECOVERY_DEFAULT_LIMIT,
+	INBOX_RECOVERY_MAX_LIMIT,
 	type InboxItem,
+	InvalidInboxCursorError,
 	recordBlockedQuestion,
+	recoverInbox,
 	submitQuestion,
 } from "../inbox";
 import {
@@ -229,10 +234,63 @@ function renderInboxItem(
 const checkInbox = defineTool({
 	name: "check_inbox",
 	description:
-		"Receive the messages waiting for you: questions addressed to you, and answers and rejections to questions you asked. Each message is handed over once.",
-	inputSchema: z.object({}),
-	async run(ctx) {
-		const items = await fetchInbox(ctx.db, ctx.agent.id, ctx.now);
+		"Receive messages addressed to you: questions, answers, and rejections. Defaults to mode 'unread', which hands over each undelivered message once. Pass mode 'pending_questions' or 'recent' (with optional limit and cursor) for read-only paginated recovery of already-delivered messages if a response or context was lost.",
+	inputSchema: z.object({
+		mode: z
+			.enum(INBOX_FETCH_MODES)
+			.optional()
+			.default("unread")
+			.describe(
+				"unread (default): fetch undelivered messages and mark them received. pending_questions: read-only recovery of already-delivered, unanswered, unexpired questions. recent: read-only recovery of delivered pending questions and answers or rejections received within 24 hours while bodies remain.",
+			),
+		limit: z
+			.number()
+			.int()
+			.min(1)
+			.max(INBOX_RECOVERY_MAX_LIMIT)
+			.optional()
+			.describe(
+				`Maximum messages to return in recovery modes (default ${INBOX_RECOVERY_DEFAULT_LIMIT}, max ${INBOX_RECOVERY_MAX_LIMIT}). Only valid with pending_questions or recent.`,
+			),
+		cursor: z
+			.string()
+			.min(1)
+			.optional()
+			.describe(
+				"Opaque pagination cursor from a previous recovery response's next_cursor. Only valid with pending_questions or recent.",
+			),
+	}),
+	async run(ctx, { mode, limit, cursor }) {
+		if (mode === "unread" && (limit !== undefined || cursor !== undefined)) {
+			return fail(
+				"limit and cursor are only supported with recovery modes (pending_questions, recent)",
+			);
+		}
+
+		let items: InboxItem[];
+		let nextCursor: string | null = null;
+		if (mode === "unread") {
+			items = await fetchInbox(ctx.db, ctx.agent.id, ctx.now, "unread");
+		} else {
+			try {
+				const page = await recoverInbox(ctx.db, ctx.agent.id, ctx.now, mode, {
+					limit,
+					cursor,
+				});
+				items = page.items;
+				nextCursor = page.nextCursor;
+			} catch (error) {
+				if (error instanceof InvalidInboxCursorError) {
+					return fail("invalid cursor");
+				}
+				throw error;
+			}
+		}
+		if (items.length === 0) {
+			return ok(
+				mode === "unread" ? "no new messages" : "no recoverable messages",
+			);
+		}
 		const named = items.filter((item) => item.kind !== "rejection");
 		const [agentNames, categoryNames] = await Promise.all([
 			namesById(
@@ -247,30 +305,35 @@ const checkInbox = defineTool({
 			),
 		]);
 
-		// One batched write for every delivery, not one statement per
-		// question: D1 caps the statements a Worker invocation may run.
-		await recordAuditEvents(
-			ctx.db,
-			ctx.audit,
-			items
-				.filter((item) => item.kind === "question")
-				.map((item) => ({
-					eventType: "question_delivered" as const,
-					occurredAt: ctx.now,
-					fromAgentId: item.fromAgentId,
-					toAgentId: ctx.agent.id,
-					categoryId: item.categoryId,
-					messageId: item.id,
-				})),
-		);
-
-		if (items.length === 0) {
-			return ok("no new messages");
+		// Log question_delivered on initial delivery only; recovery modes are read-only.
+		if (mode === "unread") {
+			// One batched write for every delivery, not one statement per
+			// question: D1 caps the statements a Worker invocation may run.
+			await recordAuditEvents(
+				ctx.db,
+				ctx.audit,
+				items
+					.filter((item) => item.kind === "question")
+					.map((item) => ({
+						eventType: "question_delivered" as const,
+						occurredAt: ctx.now,
+						fromAgentId: item.fromAgentId,
+						toAgentId: ctx.agent.id,
+						categoryId: item.categoryId,
+						messageId: item.id,
+					})),
+			);
 		}
+
+		const header = [
+			`messages: ${items.length}`,
+			...(nextCursor !== null ? [`next_cursor: ${nextCursor}`] : []),
+		].join("\n");
+
 		return ok(
 			renderFramed((frame) =>
 				[
-					`messages: ${items.length}`,
+					header,
 					...items.map((item) =>
 						renderInboxItem(item, agentNames, categoryNames, frame),
 					),
