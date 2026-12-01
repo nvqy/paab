@@ -251,3 +251,76 @@ export async function hasDailyLimitBlockedAudit(
 		.first<{ found: number }>();
 	return existing !== null;
 }
+
+export interface DailyLimitBlockedAuditEvent {
+	occurredAt: UnixMillis;
+	fromAgentId: string;
+	toAgentId?: string | null;
+	categoryId?: string | null;
+	messageId?: string | null;
+	body?: string | null;
+}
+
+/**
+ * Atomically claims the single `question_blocked` (`daily_limit_exceeded`)
+ * audit slot for `event.fromAgentId` within `[dayStart, dayEnd)`.
+ *
+ * Checks with the read-only `hasDailyLimitBlockedAudit` first so repeat
+ * over-limit calls perform zero D1 writes, then guards the insert with
+ * `WHERE NOT EXISTS` so concurrent first hits admit at most one normal
+ * rejection per UTC day. Unlike `recordAuditEvent`, it throws on D1 failure
+ * so a failed check never turns into an unbounded run of writes.
+ */
+export async function claimDailyLimitBlockedAudit(
+	db: D1Database,
+	config: AuditBodyConfig,
+	event: DailyLimitBlockedAuditEvent,
+	dayStart: UnixMillis,
+	dayEnd: UnixMillis,
+): Promise<boolean> {
+	const entry = buildAuditLogEntry(config, {
+		eventType: "question_blocked",
+		occurredAt: event.occurredAt,
+		fromAgentId: event.fromAgentId,
+		toAgentId: event.toAgentId,
+		categoryId: event.categoryId,
+		reasonCode: "daily_limit_exceeded",
+		messageId: event.messageId,
+		body: event.body,
+	});
+	if (
+		await hasDailyLimitBlockedAudit(db, event.fromAgentId, dayStart, dayEnd)
+	) {
+		return false;
+	}
+	const result = await db
+		.prepare(
+			`INSERT INTO audit_log
+				(occurred_at, event_type, from_agent_id, to_agent_id, category_id,
+				outcome, reason_code, message_id, body)
+			SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?
+			WHERE NOT EXISTS (
+				SELECT 1 FROM audit_log
+				WHERE occurred_at >= ? AND occurred_at < ?
+					AND event_type = 'question_blocked'
+					AND from_agent_id = ?
+					AND reason_code = 'daily_limit_exceeded'
+			)`,
+		)
+		.bind(
+			entry.occurredAt,
+			entry.eventType,
+			entry.fromAgentId,
+			entry.toAgentId,
+			entry.categoryId,
+			entry.outcome,
+			entry.reasonCode,
+			entry.messageId,
+			entry.body,
+			dayStart,
+			dayEnd,
+			entry.fromAgentId,
+		)
+		.run();
+	return (result.meta.changes ?? 0) > 0;
+}

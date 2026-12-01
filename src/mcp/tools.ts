@@ -2,10 +2,11 @@ import { z } from "zod";
 import { submitPendingDescription } from "../adminbot/descriptions";
 import {
 	type AuditBodyConfig,
-	hasDailyLimitBlockedAudit,
+	claimDailyLimitBlockedAudit,
 	recordAuditEvent,
 	recordAuditEvents,
 } from "../audit";
+import { newId } from "../db";
 import {
 	type AnswerFailureReason,
 	type AnswerQuestionInput,
@@ -187,17 +188,36 @@ const ask = defineTool({
 			// reply would ever reach. The limit is judged before the
 			// recipient and category, so this error reveals nothing about
 			// them (design 3.4).
+			const questionId = newId();
 			const dayStart = utcDayStart(ctx.now);
-			if (
-				await hasDailyLimitBlockedAudit(
-					ctx.db,
-					ctx.agent.id,
-					dayStart,
-					dayStart + UTC_DAY_MS,
-				)
-			) {
+			const claimed = await claimDailyLimitBlockedAudit(
+				ctx.db,
+				ctx.audit,
+				{
+					occurredAt: ctx.now,
+					fromAgentId: ctx.agent.id,
+					toAgentId: decision.toAgentId,
+					categoryId: decision.categoryId,
+					messageId: questionId,
+				},
+				dayStart,
+				dayStart + UTC_DAY_MS,
+			);
+			if (!claimed) {
 				return fail(DAILY_LIMIT_REACHED);
 			}
+			await recordBlockedQuestion(ctx.db, {
+				questionId,
+				fromAgentId: ctx.agent.id,
+				toAgentId: decision.toAgentId,
+				categoryId: decision.categoryId,
+				now: ctx.now,
+			});
+			await scheduleDelayedWake(ctx.db, {
+				agentId: ctx.agent.id,
+				now: ctx.now,
+			});
+			return askResult(questionId);
 		}
 
 		const { questionId } = await recordBlockedQuestion(ctx.db, {

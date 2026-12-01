@@ -73,6 +73,8 @@ export async function submitQuestion(
 }
 
 export interface RecordBlockedQuestionInput {
+	/** Caller-supplied question ID, when an audit claim already reserved it. */
+	questionId?: string;
 	fromAgentId: string;
 	/** Null when the requested recipient does not exist. */
 	toAgentId: string | null;
@@ -93,7 +95,7 @@ export async function recordBlockedQuestion(
 	db: D1Database,
 	input: RecordBlockedQuestionInput,
 ): Promise<{ questionId: string }> {
-	const questionId = newId();
+	const questionId = input.questionId ?? newId();
 	await db.batch([
 		insertMessage(db, {
 			id: questionId,

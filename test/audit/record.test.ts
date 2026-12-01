@@ -4,6 +4,7 @@ import {
 	AUDIT_WRITE_CHUNK,
 	type AuditBodyConfig,
 	type AuditEvent,
+	claimDailyLimitBlockedAudit,
 	hasDailyLimitBlockedAudit,
 	queryAuditLog,
 	recordAuditEvent,
@@ -520,5 +521,68 @@ describe("hasDailyLimitBlockedAudit", () => {
 		await expect(
 			hasDailyLimitBlockedAudit(failingDb, "agent-a", T0, T0 + DAY_MS),
 		).rejects.toThrow("D1 is down");
+	});
+});
+
+describe("claimDailyLimitBlockedAudit", () => {
+	it("claims at most one daily_limit_exceeded row per agent per UTC day under concurrency", async () => {
+		const results = await Promise.all(
+			Array.from({ length: 5 }, (_, i) =>
+				claimDailyLimitBlockedAudit(
+					db,
+					RECORDING,
+					{
+						occurredAt: T0 + i,
+						fromAgentId: "agent-a",
+						toAgentId: "agent-b",
+						categoryId: "category-schedule",
+						messageId: `q-${i}`,
+					},
+					T0,
+					T0 + DAY_MS,
+				),
+			),
+		);
+		expect(results.filter(Boolean)).toHaveLength(1);
+		expect(results.filter((claimed) => !claimed)).toHaveLength(4);
+
+		// Repeat call after the claim only runs the read-only SELECT.
+		const prepare = vi.spyOn(db, "prepare");
+		expect(
+			await claimDailyLimitBlockedAudit(
+				db,
+				RECORDING,
+				{
+					occurredAt: T0 + 100,
+					fromAgentId: "agent-a",
+					toAgentId: "agent-b",
+					categoryId: "category-schedule",
+					messageId: "q-later",
+				},
+				T0,
+				T0 + DAY_MS,
+			),
+		).toBe(false);
+		expect(prepare.mock.calls.every(([sql]) => /^\s*SELECT/i.test(sql))).toBe(
+			true,
+		);
+
+		// Next UTC day can claim again.
+		expect(
+			await claimDailyLimitBlockedAudit(
+				db,
+				RECORDING,
+				{
+					occurredAt: T0 + DAY_MS,
+					fromAgentId: "agent-a",
+					toAgentId: "agent-b",
+					categoryId: "category-schedule",
+					messageId: "q-day2",
+				},
+				T0 + DAY_MS,
+				T0 + 2 * DAY_MS,
+			),
+		).toBe(true);
+		expect(await storedRows()).toHaveLength(2);
 	});
 });

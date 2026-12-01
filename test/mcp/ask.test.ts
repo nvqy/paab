@@ -117,14 +117,21 @@ describe("ask", () => {
 		expect(await messageCount()).toBe(0);
 	});
 
-	it("enforces daily_question_limit atomically across concurrent ask calls", async () => {
+	it("enforces daily_question_limit atomically across concurrent ask calls and caps over-limit writes to once per day", async () => {
 		await world.db
 			.prepare("UPDATE agents SET daily_question_limit = 2 WHERE id = ?")
 			.bind(world.alice.agent.id)
 			.run();
+		await configureAgentWebhook(world.db, {
+			agentId: world.alice.agent.id,
+			url: "https://hooks.example.com/alice",
+			authMode: "paab_hmac",
+			actor: { actorType: "owner", actorId: "owner@example.com" },
+			now: T0,
+		});
 
-		const alice = await connect(world.alice.token);
-		const bob = await connect(world.bob.token);
+		const alice = await connect(world.alice.token, { now: T0 });
+		const bob = await connect(world.bob.token, { now: T0 });
 
 		const initialId = await askBob(alice, "First question");
 
@@ -137,12 +144,16 @@ describe("ask", () => {
 				}),
 			),
 		);
-		for (const res of concurrentResults) {
-			expect(res.isError).toBe(false);
+		const okResults = concurrentResults.filter((res) => !res.isError);
+		const refusedResults = concurrentResults.filter((res) => res.isError);
+		// 1 accepted question + 1 first over-limit rejection; remaining 3 fail at once.
+		expect(okResults).toHaveLength(2);
+		expect(refusedResults).toHaveLength(3);
+		for (const res of refusedResults) {
+			expect(withoutFooter(res.text)).toContain("daily question limit reached");
+			expect(() => questionIdOf(res.text)).toThrow();
 		}
-		const concurrentIds = concurrentResults.map((res) =>
-			questionIdOf(res.text),
-		);
+		const okIds = okResults.map((res) => questionIdOf(res.text));
 
 		const { results: questionRows } = await world.db
 			.prepare(
@@ -155,48 +166,66 @@ describe("ask", () => {
 		const blocked = questionRows.filter((row) => row.status === "blocked");
 		expect(pending).toHaveLength(2);
 		expect(pending.map((row) => row.id)).toContain(initialId);
-		expect(blocked).toHaveLength(4);
-		for (const row of blocked) {
-			expect(row.body).toBeNull();
-			expect(concurrentIds).toContain(row.id);
-		}
+		expect(blocked).toHaveLength(1);
+		expect(blocked[0]?.body).toBeNull();
+		expect(okIds).toContain(blocked[0]?.id);
 
 		const bobInbox = await call(bob, "check_inbox");
 		expect(bobInbox.text).toContain("messages: 2");
 
 		const aliceInbox = await call(alice, "check_inbox");
-		expect(aliceInbox.text).toContain("messages: 4");
-		for (const row of blocked) {
-			expect(aliceInbox.text).toContain(`question_id: ${row.id}`);
-		}
+		expect(aliceInbox.text).toContain("messages: 1");
+		expect(aliceInbox.text).toContain(`question_id: ${blocked[0]?.id}`);
 
 		const audits = await queryAuditLog(world.db);
 		const concurrentAudits = audits.filter(
-			(entry) =>
-				entry.messageId !== null && concurrentIds.includes(entry.messageId),
+			(entry) => entry.messageId !== null && okIds.includes(entry.messageId),
 		);
 		expect(
 			concurrentAudits.filter(
 				(entry) => entry.eventType === "question_accepted",
 			),
 		).toHaveLength(1);
-		const blockedAudits = concurrentAudits.filter(
-			(entry) => entry.eventType === "question_blocked",
+		const blockedAudits = await limitAudits();
+		expect(blockedAudits).toHaveLength(1);
+		expect(blockedAudits[0]?.messageId).toBe(blocked[0]?.id);
+
+		const writesAfterRace = await rowCounts();
+		expect(writesAfterRace.deliveries).toBe(1);
+
+		// Additional concurrent asks after the daily over-limit slot is used write nothing.
+		const extraResults = await Promise.all(
+			Array.from({ length: 3 }, (_, i) =>
+				call(alice, "ask", {
+					to: "bob",
+					category: "schedule",
+					question: `Extra over-limit ${i}`,
+				}),
+			),
 		);
-		expect(blockedAudits).toHaveLength(4);
-		for (const entry of blockedAudits) {
-			expect(entry.reasonCode).toBe("daily_limit_exceeded");
+		for (const res of extraResults) {
+			expect(res.isError).toBe(true);
+			expect(withoutFooter(res.text)).toContain("daily question limit reached");
+			expect(() => questionIdOf(res.text)).toThrow();
 		}
+		expect(await rowCounts()).toEqual(writesAfterRace);
 	});
 
-	it("blocks every concurrent ask call when daily_question_limit is 0", async () => {
+	it("blocks every concurrent ask call when daily_question_limit is 0 and writes only once", async () => {
 		await world.db
 			.prepare("UPDATE agents SET daily_question_limit = 0 WHERE id = ?")
 			.bind(world.alice.agent.id)
 			.run();
+		await configureAgentWebhook(world.db, {
+			agentId: world.alice.agent.id,
+			url: "https://hooks.example.com/alice",
+			authMode: "paab_hmac",
+			actor: { actorType: "owner", actorId: "owner@example.com" },
+			now: T0,
+		});
 
-		const alice = await connect(world.alice.token);
-		const bob = await connect(world.bob.token);
+		const alice = await connect(world.alice.token, { now: T0 });
+		const bob = await connect(world.bob.token, { now: T0 });
 
 		const results = await Promise.all(
 			Array.from({ length: 3 }, (_, i) =>
@@ -207,10 +236,15 @@ describe("ask", () => {
 				}),
 			),
 		);
-		for (const res of results) {
-			expect(res.isError).toBe(false);
+		const okResults = results.filter((res) => !res.isError);
+		const refusedResults = results.filter((res) => res.isError);
+		expect(okResults).toHaveLength(1);
+		expect(refusedResults).toHaveLength(2);
+		const firstBlockedId = questionIdOf(okResults[0]?.text ?? "");
+		for (const res of refusedResults) {
+			expect(withoutFooter(res.text)).toContain("daily question limit reached");
+			expect(() => questionIdOf(res.text)).toThrow();
 		}
-		const ids = results.map((res) => questionIdOf(res.text));
 
 		const { results: questionRows } = await world.db
 			.prepare(
@@ -222,70 +256,79 @@ describe("ask", () => {
 			0,
 		);
 		expect(questionRows.filter((row) => row.status === "blocked")).toHaveLength(
-			3,
+			1,
 		);
+		expect(questionRows[0]?.id).toBe(firstBlockedId);
 
 		const bobInbox = await call(bob, "check_inbox");
 		expect(bobInbox.text).toContain("no new messages");
 
 		const aliceInbox = await call(alice, "check_inbox");
-		expect(aliceInbox.text).toContain("messages: 3");
-		for (const id of ids) {
-			expect(aliceInbox.text).toContain(`question_id: ${id}`);
-		}
+		expect(aliceInbox.text).toContain("messages: 1");
+		expect(aliceInbox.text).toContain(`question_id: ${firstBlockedId}`);
 
 		const audits = await queryAuditLog(world.db);
-		expect(audits).toHaveLength(3);
-		for (const entry of audits) {
-			expect(entry.eventType).toBe("question_blocked");
-			expect(entry.reasonCode).toBe("daily_limit_exceeded");
-		}
+		expect(audits).toHaveLength(1);
+		expect(audits[0]).toMatchObject({
+			eventType: "question_blocked",
+			reasonCode: "daily_limit_exceeded",
+			messageId: firstBlockedId,
+		});
+		expect((await rowCounts()).deliveries).toBe(1);
 	});
 
-	it("preserves reason-code precedence when already at daily_question_limit", async () => {
+	it("prioritizes daily_limit_exceeded ahead of rule and recipient checks once at daily_question_limit", async () => {
 		await world.db
 			.prepare("UPDATE agents SET daily_question_limit = 1 WHERE id = ?")
 			.bind(world.alice.agent.id)
 			.run();
 
-		const alice = await connect(world.alice.token);
+		const alice = await connect(world.alice.token, { now: T0 });
 		await askBob(alice, "Consumes daily quota");
 
-		const noRuleId = questionIdOf(
-			(
-				await call(alice, "ask", {
-					to: "bob",
-					category: "health",
-					question: "No rule",
-				})
-			).text,
-		);
-		const missingRecipientId = questionIdOf(
-			(
-				await call(alice, "ask", {
-					to: "nobody",
-					category: "schedule",
-					question: "Missing recipient",
-				})
-			).text,
-		);
-		const overLimitId = questionIdOf(
-			(
-				await call(alice, "ask", {
-					to: "bob",
-					category: "schedule",
-					question: "Over limit",
-				})
-			).text,
-		);
+		// First over-limit ask hits daily_limit_exceeded before no_allow_rule.
+		const firstOver = await call(alice, "ask", {
+			to: "bob",
+			category: "health",
+			question: "No rule",
+		});
+		expect(firstOver.isError).toBe(false);
+		const firstOverId = questionIdOf(firstOver.text);
+		const writesAfterFirst = await rowCounts();
 
-		const audits = await queryAuditLog(world.db);
-		const reasonByMessage = new Map(
-			audits.map((entry) => [entry.messageId, entry.reasonCode]),
+		// Later over-limit asks (missing recipient or allowed target) fail immediately with zero writes.
+		const missingRecipient = await call(alice, "ask", {
+			to: "nobody",
+			category: "schedule",
+			question: "Missing recipient",
+		});
+		expect(missingRecipient.isError).toBe(true);
+		expect(withoutFooter(missingRecipient.text)).toContain(
+			"daily question limit reached",
 		);
-		expect(reasonByMessage.get(noRuleId)).toBe("no_allow_rule");
-		expect(reasonByMessage.get(missingRecipientId)).toBe("recipient_not_found");
-		expect(reasonByMessage.get(overLimitId)).toBe("daily_limit_exceeded");
+		expect(() => questionIdOf(missingRecipient.text)).toThrow();
+
+		const overLimit = await call(alice, "ask", {
+			to: "bob",
+			category: "schedule",
+			question: "Over limit",
+		});
+		expect(overLimit.isError).toBe(true);
+		expect(withoutFooter(overLimit.text)).toContain(
+			"daily question limit reached",
+		);
+		expect(() => questionIdOf(overLimit.text)).toThrow();
+
+		expect(await rowCounts()).toEqual(writesAfterFirst);
+
+		const blockedAudits = (await queryAuditLog(world.db)).filter(
+			(entry) => entry.eventType === "question_blocked",
+		);
+		expect(blockedAudits).toHaveLength(1);
+		expect(blockedAudits[0]).toMatchObject({
+			messageId: firstOverId,
+			reasonCode: "daily_limit_exceeded",
+		});
 	});
 
 	it("rejects the first over-limit ask of a UTC day through the inbox and refuses later ones without writing", async () => {
