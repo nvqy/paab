@@ -9,6 +9,7 @@ import {
 	queryChangeLog,
 	revokeAllowRule,
 } from "../../admin";
+import { adminRedirectResponse, type FlashKind } from "../flash";
 import { adminPageResponse, type FlashMessage } from "../layout";
 import type { AdminGetContext, AdminPostContext, AdminRoute } from "../router";
 import {
@@ -43,6 +44,14 @@ function ownerActor(ctx: AdminGetContext) {
 	return { actorType: "owner" as const, actorId: ctx.user.email };
 }
 
+function redirectRules(
+	ctx: AdminPostContext,
+	kind: FlashKind,
+	message: string,
+): Response {
+	return adminRedirectResponse(RULES_PATH, ctx.url, { kind, message });
+}
+
 async function renderRulesScreen(
 	ctx: AdminGetContext,
 	options: {
@@ -65,7 +74,7 @@ async function renderRulesScreen(
 			currentPath: RULES_PATH,
 			user: ctx.user,
 			devMode: ctx.devMode,
-			flash: options.flash,
+			flash: options.flash ?? ctx.flash,
 			body: renderRulesPage({
 				csrfToken: ctx.csrfToken,
 				ruleGroups,
@@ -95,6 +104,8 @@ async function handleGrantRule(ctx: AdminPostContext): Promise<Response> {
 		actor: ownerActor(ctx),
 		now: ctx.now,
 	});
+	// Input errors write nothing, so re-render with the submitted values
+	// instead of redirecting; only a successful grant follows PRG.
 	if (!result.ok) {
 		return renderRulesScreen(ctx, {
 			status: statusForAdminError(result.code),
@@ -103,9 +114,7 @@ async function handleGrantRule(ctx: AdminPostContext): Promise<Response> {
 		});
 	}
 
-	return renderRulesScreen(ctx, {
-		flash: { kind: "success", message: "許可ルールを追加しました。" },
-	});
+	return redirectRules(ctx, "success", "許可ルールを追加しました。");
 }
 
 async function handleRevokeRule(ctx: AdminPostContext): Promise<Response> {
@@ -121,15 +130,10 @@ async function handleRevokeRule(ctx: AdminPostContext): Promise<Response> {
 		now: ctx.now,
 	});
 	if (!result.ok) {
-		return renderRulesScreen(ctx, {
-			status: statusForAdminError(result.code),
-			flash: { kind: "error", message: result.message },
-		});
+		return redirectRules(ctx, "error", result.message);
 	}
 
-	return renderRulesScreen(ctx, {
-		flash: { kind: "success", message: "許可ルールを取り消しました。" },
-	});
+	return redirectRules(ctx, "success", "許可ルールを取り消しました。");
 }
 
 async function handleCreateCategory(ctx: AdminPostContext): Promise<Response> {
@@ -147,12 +151,11 @@ async function handleCreateCategory(ctx: AdminPostContext): Promise<Response> {
 		});
 	}
 
-	return renderRulesScreen(ctx, {
-		flash: {
-			kind: "success",
-			message: `カテゴリ「${result.data.category.name}」を追加しました。`,
-		},
-	});
+	return redirectRules(
+		ctx,
+		"success",
+		`カテゴリ「${result.data.category.name}」を追加しました。`,
+	);
 }
 
 async function handleGetDeleteCategory(
@@ -169,6 +172,7 @@ async function handleGetDeleteCategory(
 				currentPath: RULES_PATH,
 				user: ctx.user,
 				devMode: ctx.devMode,
+				flash: ctx.flash,
 				body: renderCategoryNotFoundPage(),
 			},
 			404,
@@ -180,6 +184,7 @@ async function handleGetDeleteCategory(
 		currentPath: RULES_PATH,
 		user: ctx.user,
 		devMode: ctx.devMode,
+		flash: ctx.flash,
 		body: renderDeleteCategoryPage({
 			csrfToken: ctx.csrfToken,
 			category: target.category,
@@ -198,31 +203,40 @@ async function handlePostDeleteCategory(
 		now: ctx.now,
 	});
 	if (!result.ok) {
-		return renderRulesScreen(ctx, {
-			status: statusForAdminError(result.code),
-			flash: { kind: "error", message: result.message },
-		});
+		return redirectRules(ctx, "error", result.message);
 	}
 
-	return renderRulesScreen(ctx, {
-		flash: {
-			kind: "success",
-			message: `カテゴリ「${result.data.category.name}」を削除しました（許可ルール ${result.data.deletedAllowRuleCount} 件も削除）。`,
-		},
-	});
+	return redirectRules(
+		ctx,
+		"success",
+		`カテゴリ「${result.data.category.name}」を削除しました（許可ルール ${result.data.deletedAllowRuleCount} 件も削除）。`,
+	);
 }
 
 /** Routes for editing directional allow rules and question categories under `/admin`. */
 export function ruleRoutes(): AdminRoute[] {
 	return [
 		{ pattern: RULES_PATH, get: handleGetRules },
-		{ pattern: "/admin/rules/grant", post: handleGrantRule },
-		{ pattern: "/admin/rules/revoke", post: handleRevokeRule },
-		{ pattern: "/admin/categories", post: handleCreateCategory },
+		{
+			pattern: "/admin/rules/grant",
+			post: handleGrantRule,
+			fallbackPath: RULES_PATH,
+		},
+		{
+			pattern: "/admin/rules/revoke",
+			post: handleRevokeRule,
+			fallbackPath: RULES_PATH,
+		},
+		{
+			pattern: "/admin/categories",
+			post: handleCreateCategory,
+			fallbackPath: RULES_PATH,
+		},
 		{
 			pattern: "/admin/categories/:id/delete",
 			get: handleGetDeleteCategory,
 			post: handlePostDeleteCategory,
+			fallbackPath: RULES_PATH,
 		},
 	];
 }

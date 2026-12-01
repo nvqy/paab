@@ -12,9 +12,11 @@ import { BRIDGE_REJECTION_DELAY_MS } from "../../../src/inbox";
 import { handleAdminRequest, type UiEnv } from "../../../src/ui";
 import { createTestDb } from "../../helpers/db";
 import { seedAgent, seedCategory, T0 } from "../../helpers/fixtures";
+import { TestCookieJar } from "../../helpers/ui-cookies";
 import { call, connect, withoutFooter } from "../../mcp/support";
 
 const OWNER_EMAIL = "owner@example.com";
+const ADMIN_ORIGIN = new URL("https://localhost");
 
 let db: D1Database;
 
@@ -34,8 +36,17 @@ function devEnv(devUser = OWNER_EMAIL): UiEnv {
 }
 
 interface CsrfSession {
+	jar: TestCookieJar;
 	cookie: string;
 	token: string;
+}
+
+function syncSession(session: CsrfSession): void {
+	session.cookie = session.jar.header();
+	const token = session.jar.csrfToken(ADMIN_ORIGIN);
+	if (token !== undefined) {
+		session.token = token;
+	}
 }
 
 async function openRulesSession(now = T0): Promise<{
@@ -48,15 +59,15 @@ async function openRulesSession(now = T0): Promise<{
 		devEnv(),
 		now,
 	);
-	const setCookie = response.headers.get("Set-Cookie") ?? "";
-	const cookie = setCookie.split(";", 1)[0] ?? "";
+	const jar = new TestCookieJar();
+	jar.applyResponse(response);
 	const html = await response.text();
 	const tokenMatch = /name="csrf_token" value="([^"]+)"/.exec(html);
-	if (!cookie || !tokenMatch?.[1]) {
+	if (!jar.header() || !tokenMatch?.[1]) {
 		throw new Error("Expected CSRF cookie and hidden token on /admin/rules");
 	}
 	return {
-		session: { cookie, token: tokenMatch[1] },
+		session: { jar, cookie: jar.header(), token: tokenMatch[1] },
 		response,
 		html,
 	};
@@ -67,14 +78,19 @@ async function adminGet(
 	session?: CsrfSession,
 	now = T0,
 ): Promise<Response> {
-	return handleAdminRequest(
+	const response = await handleAdminRequest(
 		new Request(`https://localhost${path}`, {
 			method: "GET",
-			headers: session ? { Cookie: session.cookie } : {},
+			headers: session ? { Cookie: session.jar.header() } : {},
 		}),
 		devEnv(),
 		now,
 	);
+	if (session) {
+		session.jar.applyResponse(response);
+		syncSession(session);
+	}
+	return response;
 }
 
 async function adminPost(
@@ -83,11 +99,11 @@ async function adminPost(
 	fields: Record<string, string>,
 	now = T0,
 ): Promise<Response> {
-	return handleAdminRequest(
+	const postResponse = await handleAdminRequest(
 		new Request(`https://localhost${path}`, {
 			method: "POST",
 			headers: {
-				Cookie: session.cookie,
+				Cookie: session.jar.header(),
 				Origin: "https://localhost",
 			},
 			body: new URLSearchParams({
@@ -98,6 +114,14 @@ async function adminPost(
 		devEnv(),
 		now,
 	);
+	session.jar.applyResponse(postResponse);
+	syncSession(session);
+	if (postResponse.status === 303) {
+		const location = postResponse.headers.get("Location");
+		expect(location).toBe("/admin/rules");
+		return adminGet(location ?? "/admin/rules", session, now);
+	}
+	return postResponse;
 }
 
 async function sha256HeaderValue(text: string): Promise<string> {
@@ -437,7 +461,10 @@ describe("Categories lifecycle and delete confirmation", () => {
 			session,
 			{},
 		);
-		expect(postMissing.status).toBe(404);
+		expect(postMissing.status).toBe(200);
+		const postMissingHtml = await postMissing.text();
+		expect(postMissingHtml).toContain('class="banner banner-error"');
+		expect(postMissingHtml).toContain("見つかりません");
 	});
 });
 
@@ -530,8 +557,16 @@ describe("change_log ordering, validation errors, CSRF, and XSS escaping", () =>
 			to_agent_id: alice.id,
 			category_id: work.id,
 		});
+		// Input errors re-render in place (no PRG) so the selections are kept.
 		expect(selfRule.status).toBe(400);
-		expect(await selfRule.text()).toContain("自分自身への質問を許可するルール");
+		expect(selfRule.headers.get("Location")).toBeNull();
+		const selfRuleHtml = await selfRule.text();
+		expect(selfRuleHtml).toContain('class="banner banner-error"');
+		expect(selfRuleHtml).toContain("自分自身への質問を許可するルール");
+		expect(selfRuleHtml.split(`value="${alice.id}" selected`).length - 1).toBe(
+			2,
+		);
+		expect(selfRuleHtml).toContain(`value="${work.id}" selected`);
 
 		await adminPost("/admin/rules/grant", session, {
 			from_agent_id: alice.id,
@@ -544,20 +579,30 @@ describe("change_log ordering, validation errors, CSRF, and XSS escaping", () =>
 			category_id: work.id,
 		});
 		expect(duplicateRule.status).toBe(409);
-		expect(await duplicateRule.text()).toContain(
-			"同じ許可ルールがすでに存在します",
-		);
+		const duplicateRuleHtml = await duplicateRule.text();
+		expect(duplicateRuleHtml).toContain('class="banner banner-error"');
+		expect(duplicateRuleHtml).toContain("同じ許可ルールがすでに存在します");
+		expect(duplicateRuleHtml).toContain(`value="${alice.id}" selected`);
+		expect(duplicateRuleHtml).toContain(`value="${bob.id}" selected`);
+		expect(duplicateRuleHtml).toContain(`value="${work.id}" selected`);
 
 		const badCategory = await adminPost("/admin/categories", session, {
 			name: "a,b",
 		});
 		expect(badCategory.status).toBe(400);
-		expect(await badCategory.text()).toContain("カンマ");
+		expect(badCategory.headers.get("Location")).toBeNull();
+		const badCategoryHtml = await badCategory.text();
+		expect(badCategoryHtml).toContain('class="banner banner-error"');
+		expect(badCategoryHtml).toContain("カンマ");
+		expect(badCategoryHtml).toMatch(/id="category-name"[^>]*value="a,b"/);
 
 		const dupCategory = await adminPost("/admin/categories", session, {
 			name: " 仕事 ",
 		});
 		expect(dupCategory.status).toBe(409);
+		const dupCategoryHtml = await dupCategory.text();
+		expect(dupCategoryHtml).toContain('class="banner banner-error"');
+		expect(dupCategoryHtml).toMatch(/id="category-name"[^>]*value=" 仕事 "/);
 
 		const xssRes = await adminPost(
 			"/admin/categories",
