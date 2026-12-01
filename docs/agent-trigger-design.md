@@ -33,7 +33,7 @@ Meta Muse の補足として、公式ハードウェア向け SDK（`facebookinc
 | 案 | 仕組み | 利点 | 欠点 | 判断 |
 | --- | --- | --- | --- | --- |
 | 案 A. 本文なし HTTP Webhook と外部アダプタ | 新着時に登録 URL へ固定 JSON `{"event":"inbox_wake"}` を送る。認証は Standard Webhooks、認証ヘッダー、独自 HMAC から選ぶ。Webhook 非対応製品には別 Worker 等の外部アダプタを宛先として登録する | Workers Free プランのまま動く。paab 本体が各製品のアカウント資格情報や有料メール基盤を抱えない。[設計書 2.3 節](design.md#23-規則) と整合する | Webhook 非対応製品を即時起動したい場合、外部アダプタの運用が 1 つ増える | **採用（プッシュ対応製品の主軸、確定）** |
-| 案 B. 未読件数窓口（`GET /unread`）と定期確認・フック | `unread_count` 専用トークンで未読件数だけを返す HTTP 窓口を設ける。エージェント側のフックまたは定期 cron で確認し、新着時だけ `check_inbox` を呼ぶ | 外部起動入口がない製品でも動く。案 A の通知失敗時の安全網になる。[設計書 2.5 節](design.md#25-vm上の定期確認スクリプト確定) に合致する | 数十秒から数分の遅延がある。cron から直接 MCP を叩く場合は空振りでも AI 利用枠を使う | **採用（Webhook 非対応製品の主軸およびフォールバック、確定）** |
+| 案 B. 未読件数窓口（`GET /unread`）と定期確認・フック | `unread_count` 専用トークンで未読件数だけを返す HTTP 窓口を設ける。エージェント側のフックまたは定期 cron で確認し、未読が残る限りエージェントを起こして `check_inbox` を呼ぶ（設定時はクールダウンで抑制。新着イベントで動く案 A とは異なる） | 外部起動入口がない製品でも動く。案 A の通知失敗時の安全網になる。[設計書 2.5 節](design.md#25-vm上の定期確認スクリプト確定) に合致する | 数十秒から数分の遅延がある。cron から直接 MCP を叩く場合は空振りでも AI 利用枠を使う | **採用（Webhook 非対応製品の主軸およびフォールバック、確定）** |
 | 案 C. paab 本体からメール送信 | Worker から Muse Mail（`@muse.ai`）や Cue 専用アドレスへ通知メールを送る | Muse と Cue の公式メール入口を直接使える | [設計書 2.1 節](design.md#21-受信箱方式確定)（「実際のメールや外部の通知サービスは使わない」）に反する。Cloudflare Email Service の `send_email` で任意宛先へ送るには Workers Paid プランが必要（Free プランは検証済み宛先限定であり、Muse Mail は確認リンクを自動除去するため検証自体が通らない可能性が高い）。独自ドメインと SPF・DKIM 運用が増える | **不採用**（必要なら案 A の外部アダプタとして paab の外に分離する） |
 | 案 D. paab 本体に製品別 SDK を内蔵 | Muse 向けデバイス認証や各社 API クライアントを paab の Worker へ組み込む | デプロイする Worker が 1 つで済む | paab の原則（中継専用、他サービスのユーザー資格情報を持たない）が崩れる。各社の仕様変更で paab 本体が壊れやすくなる | **不採用** |
 | 案 E. MCP Events（SEP-3415）に一本化 | MCP のイベント購読仕様（`events/subscribe`、`subscriptions/listen`）を実装する | クライアント対応が揃えば登録と署名を MCP 標準に統一できる | 2026-11 時点で SEP-3415 は beta 段階であり、Muse・Grok Bot・Cue のネイティブ対応が確認できない | **後回し**（[設計書 7 節](design.md#7-後回し) と同じく将来拡張に留める） |
@@ -49,7 +49,7 @@ paab の受信箱が正本であり、トリガーは通知の欠落を許容す
 - ペイロードには質問文、回答文、送信元名、カテゴリを含めない。送信ボディは固定 JSON `{"event":"inbox_wake"}` のみとする。
 - 宛先エージェントの状態が `suspended` のときは送信しない。保留中の配達レコードも破棄する。
 - 同一エージェントへの複数新着は保留中の 1 件に集約（coalesce）し、連続発火を防ぐ。
-- 送信失敗時は上限 3 回（遅延 0 秒、60 秒、300 秒）まで再試行し、失敗確定後は `abandoned` として監査ログ（`webhook_abandoned`）へ記録する。メッセージ本体は D1 の受信箱にそのまま残る。
+- 送信失敗時は初回を含め最大 3 回（初回失敗後は 60 秒、次の失敗後は 300 秒待って計 2 回再試行）まで試し、失敗確定後は `abandoned` として監査ログ（`webhook_abandoned`）へ記録する。メッセージ本体は D1 の受信箱にそのまま残り、`check_inbox` で受け取れる（`GET /unread` は件数のみ返す）。
 - SSRF 防御として HTTPS のみ許可（ローカル試験時のみ `WEBHOOK_ALLOW_INSECURE_LOCALHOST="true"` で `localhost`、`127.0.0.1`、`[::1]` を例外許可）、プライベート・予約済み IP と内部ホスト名の拒否、`redirect: "manual"` によるリダイレクト拒否、5 秒タイムアウトを適用する。
 
 発火契機は、D1 の `messages` テーブルに配達可能な行が追加される 4 箇所に限定する。
@@ -57,7 +57,7 @@ paab の受信箱が正本であり、トリガーは通知の欠落を許容す
 | 契機 | 対象ファイル（`main`） | 通知先 | 送信タイミング | 理由 |
 | --- | --- | --- | --- | --- |
 | `ask` が許可された | `src/inbox/ask.ts`（`submitQuestion`）、`src/mcp/tools.ts`（`notifyAgentImmediately`） | 宛先エージェント | 即時（`ctx.waitUntil`） | 宛先へ質問到着を速やかに伝える |
-| `ask` がルール等で拒否された | `src/inbox/ask.ts`（`recordBlockedQuestion`）、`src/mcp/tools.ts`（`scheduleDelayedWake`） | 質問元エージェント | 遅延（60 秒後、定期実行の `processDueWebhooks` で送信） | [設計書 3.4 節](design.md#34-拒否の伝え方確定) に従い、ブリッジ拒否と回答側拒否を応答時刻の差で見分けさせない |
+| `ask` がルール等で拒否された | `src/inbox/ask.ts`（`recordBlockedQuestion`）、`src/mcp/tools.ts`（`scheduleDelayedWake`） | 質問元エージェント | 遅延（60 秒後、定期実行の `processDueWebhooks` で送信） | [設計書 3.4 節](design.md#34-拒否の伝え方確定) に従い、拒否専用の即時 Webhook は送らない（受信箱への反映自体は即時） |
 | `answer` で回答または拒否された | `src/inbox/answer.ts`（`answerQuestion`）、`src/mcp/tools.ts`（`notifyAgentImmediately`） | 質問元エージェント | 即時（`ctx.waitUntil`） | 質問元へ結果到着を伝える |
 | 定期実行で質問が期限切れになった | `src/inbox/maintenance.ts`（`expireQuestions`）、`src/mcp/maintenance.ts`（`runScheduledMaintenance`） | 質問元エージェント | 定期実行内 | 期限切れの `rejection` が質問元の受信箱へ追加されるため |
 
@@ -107,7 +107,7 @@ Webhook を直接受けられない製品、および Webhook 失敗時のフォ
 - `suspended` 状態のエージェントはトークン検証後に監査ログへ `sender_suspended` を残し HTTP 403 を返す。認証失敗時は他の窓口と同じく監査ログに `auth_failed` を残し、`WWW-Authenticate: Bearer` 付きの空の HTTP 401 を返す。`GET` 以外のメソッドは `Allow: GET` 付きの HTTP 405 を返す。
 - URL クエリ（`?token=...`）でのトークン送信はアクセスログやプロキシログに平文が残るため採用しない。
 
-Meta Muse での運用は、フックの「シークレット・コネクタ資格情報不可」制約を踏まえて次の 2 段階に分岐させる（どちらを使うかは **未確認** であり、ゲート 1・2 の実機確認待ちとして #43 で追跡している）。汎用 VM 向けの 5 分間隔ポーリング見本は `examples/poll-unread/`（`poll-unread.sh`、`wake.sh`、`crontab.example`）に同梱済みである。
+Meta Muse での運用は、フックの「シークレット・コネクタ資格情報不可」制約を踏まえて次の 2 段階に分岐させる（どちらを使うかは **未確認** であり、ゲート 1（#27）・ゲート 2（#43）の実機確認待ちとして追跡している）。汎用 VM 向けの 5 分間隔ポーリング見本は `examples/poll-unread/`（`poll-unread.sh`、`wake.sh`、`crontab.example`）に同梱済みである。
 
 1. **フック経由の軽量ポーリング（第 1 候補）**。実機検証で Muse フックから paab ホストへの HTTP GET と `Authorization` ヘッダー送信、および `wake` 後のワーカーからの Custom MCP 呼び出しが通る場合、既定 60 秒間隔の Muse フックで `GET /unread` を監視する。件数が 1 以上なら `wake` を返し、起きたワーカーが Custom MCP の `check_inbox` と `answer` を実行する。
 2. **定期 cron による直接確認（第 2 候補）**。フックから `GET /unread` への認証付きアクセス、またはフック起動ワーカーからの Custom MCP 呼び出しが制約で通らない場合、Muse の定期 cron（5 分または 15 分間隔）のエージェントジョブから Custom MCP の `check_inbox` を直接呼ぶ。
@@ -117,12 +117,12 @@ Meta Muse での運用は、フックの「シークレット・コネクタ資�
 | 製品 | 主手段 | フォールバック | 備考 |
 | --- | --- | --- | --- |
 | Grok Bot（xAI） | Webhook（`auth_mode = 'standard_webhooks'`） | 定期ルーチンで `check_inbox` | Webhook 起動ルーチン内で Custom MCP が動くことをゲート 3（#43）で確認する |
-| Cue（Manus 2.0） | Manus Automations Webhook（`bearer_header` または `custom_header`） | 定期ルーチン、または paab の Webhook を受けて Cue 専用アドレスへメール転送する外部アダプタ | Automations Webhook が Cue 個人エージェントの記憶と MCP 接続を共有するかをゲート 4（#43）で確認する |
-| Meta Muse | Muse フック（60 秒間隔で `GET /unread`）または定期 cron（`check_inbox`） | なし（定期確認自体が受信箱の取りこぼしを防ぐ） | フックと cron のどちらを使うかはゲート 1・2（#43）で確認する。即時起動が必須になった場合のみ、paab の Webhook を受ける外部アダプタを別 Worker として外に置く |
+| Cue（Manus 2.0） | Manus Automations Webhook（`bearer_header` または `custom_header`） | 定期ルーチン、または paab の Webhook を受けて Cue 専用アドレスへメール転送する外部アダプタ | Automations Webhook が Cue 個人エージェントの記憶と MCP 接続を共有するかをゲート 4 で確認する（#43 には未登録のため、#43 へ追記または別 Issue で追跡） |
+| Meta Muse | Muse フック（60 秒間隔で `GET /unread`）または定期 cron（`check_inbox`） | なし（定期確認自体が受信箱の取りこぼしを防ぐ） | フックと cron のどちらを使うかはゲート 1（#27）・ゲート 2（#43）で確認する。即時起動が必須になった場合のみ、paab の Webhook を受ける外部アダプタを別 Worker として外に置く |
 
 ## 5. 第 4 段階の実機検証ゲート
 
-第 4 段階の実装（#66、`97765b5`）は、以下の実機検証ゲート 1〜4 を完了する前に先行して `main` へ取り込んだ。4 ゲートはいずれも未実施（**未確認**）であり、実機検証と結果の記録（[設計書 8 節](design.md#8-未確認の事実)・[設計書 6.2 節](design.md#62-対象エージェント)・[導入手順](setup.md) への反映）は #43 で追跡している。
+第 4 段階の実装（#66、`97765b5`）は、以下の実機検証ゲート 1〜4 を完了する前に先行して `main` へ取り込んだ。4 ゲートはいずれも未実施（**未確認**）である。現在の追跡先は、Muse の MCP 接続（ゲート 1）が #27、Muse の無人実行・フックと Grok Bot の起動確認（ゲート 2・3）が #43 である。Cue の文脈共有（ゲート 4）は #43 に未登録であり、#43 への追記または別 Issue で追跡する。実機検証の結果は [設計書 8 節](design.md#8-未確認の事実)・[設計書 6.2 節](design.md#62-対象エージェント)・[導入手順](setup.md) へ反映する。
 
 現行 `main` の実装は次の前提を置いている。
 
@@ -131,17 +131,17 @@ Meta Muse での運用は、フックの「シークレット・コネクタ資�
 
 `main` を [導入手順](setup.md) どおりにデプロイした環境（`/health`、`/mcp`、`/unread`、および Webhook 配達）を使って、次の 4 ゲートを実機確認する。
 
-1. **ゲート 1（Muse の接続と権限ツリー）**。`main` を [導入手順](setup.md) どおりにデプロイし、Muse へ `credentials.request_api_access`（単一 API キーの `Authorization: Bearer` ヘッダー）で `/mcp` を接続する。設定画面のコネクタ権限ツリーに `check_inbox` と `answer` が並び、事前許可または Allow を選べるか確認する。
-2. **ゲート 2（Muse の無人実行とフック）**。(a) 2 分後に 1 回だけ `check_inbox` を呼ぶ cron ジョブを作り、アプリを閉じた状態で人間承認なしに完走するか確かめる。(b) `GET /unread`（`unread_count` トークン付き、または疎通確認として `GET /health` へダミーの `Authorization` ヘッダー付き）へ HTTP GET を送る 1 回限りのフックを作り、外部 GET が通ること、および `wake` で起動したワーカーが `check_inbox` を呼べることを確かめる。
-3. **ゲート 3（Grok Bot の MCP 認証と Webhook 内実行）**。`grok.com/connectors` で paab の `/mcp` へ Bearer ヘッダー認証で接続できるか確かめる。接続できた場合、Webhook Trigger（`whsec_`）へ paab の `standard_webhooks` 配達（または手動の Standard Webhooks 署名付き POST）を送り、起動したルーチンが承認停止やスコープ制限に掛からず `check_inbox` と `answer` を呼べるか確認する。
-4. **ゲート 4（Cue の Webhook 文脈共有）**。Manus 2.0 Automations の Webhook Trigger を発火させ、起動した実行が Cue アプリ側の個人エージェントの記憶と Custom MCP 接続を使えるか、別タスクになるかを確認する。
+1. **ゲート 1（Muse の接続と権限ツリー、#27）**。`main` を [導入手順](setup.md) どおりにデプロイし、Muse へ `credentials.request_api_access`（単一 API キーの `Authorization: Bearer` ヘッダー）で `/mcp` を接続する。設定画面のコネクタ権限ツリーに `check_inbox` と `answer` が並び、事前許可または Allow を選べるか確認する。
+2. **ゲート 2（Muse の無人実行とフック、#43）**。(a) 2 分後に 1 回だけ `check_inbox` を呼ぶ cron ジョブを作り、アプリを閉じた状態で人間承認なしに完走するか確かめる。(b) フック方式の採用には、安全に用意した `unread_count` トークンを `Authorization: Bearer` ヘッダーで送って `GET /unread` が `200` と未読件数を返すこと、および `wake` で起動したワーカーが `check_inbox` を呼べることの両方を必須とする（`GET /health` は認証ヘッダーを検証しないため、予備の疎通確認のみに限定する）。資格情報をフックへ安全に渡せない場合は cron 側へ分岐する。
+3. **ゲート 3（Grok Bot の MCP 認証と Webhook 内実行、#43）**。`grok.com/connectors` で paab の `/mcp` へ Bearer ヘッダー認証で接続できるか確かめる。接続できた場合、Webhook Trigger（`whsec_`）へ paab の `standard_webhooks` 配達（または手動の Standard Webhooks 署名付き POST）を送り、起動したルーチンが承認停止やスコープ制限に掛からず `check_inbox` と `answer` を呼べるか確認する。
+4. **ゲート 4（Cue の Webhook 文脈共有、#43 未登録）**。Manus 2.0 Automations の Webhook Trigger を発火させ、起動した実行が Cue アプリ側の個人エージェントの記憶と Custom MCP 接続を使えるか、別タスクになるかを確認する。
 
 ゲート結果に応じた分岐は次のとおり。
 
 | ゲート結果 | 実装・文書への反映（#43 以降） |
 | --- | --- |
-| ゲート 1・2 ともに通過（フック HTTP と無人 MCP の両方が成功） | `GET /unread` と汎用見本（`examples/poll-unread/`）は #66 で取り込み済み。Muse フック向けサンプルと手順を追記する |
-| ゲート 2 の cron のみ通過（フックの外部 HTTP または `wake` 後の MCP が不可） | Muse は定期 cron の `check_inbox` 運用とし、Muse フック用サンプルは作らない |
+| ゲート 1・2 ともに通過（安全に用意した `unread_count` トークンで `GET /unread` が `200` と件数を返し、`wake` 後の無人 MCP も成功） | `GET /unread` と汎用見本（`examples/poll-unread/`）は #66 で取り込み済み。Muse フック向けサンプルと手順を追記する |
+| ゲート 2 の cron のみ通過（フックへ資格情報を安全に渡せない、`GET /unread` の認証付き GET が不可、または `wake` 後の MCP が不可） | Muse は定期 cron の `check_inbox` 運用とし、Muse フック用サンプルは作らない |
 | ゲート 1・2 でバックグラウンド MCP が毎回承認で停止 | Muse での完全無人応答は対象外とし、フックまたは cron は「未読あり」を利用者へ通知する用途に限定する |
 | ゲート 3 で Grok Bot の `grok.com/connectors` が OAuth 必須と判明 | Grok Bot 対応の前に OAuth 認証（[設計書 7 節](design.md#7-後回し)）を前倒しするか、対象から外す判断を行う |
 | ゲート 3 で Webhook 内からのプライベート Custom MCP が不可と判明 | Grok Bot は定期ルーチンまたは外部リレー経由へ切り替える |
