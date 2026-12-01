@@ -62,6 +62,7 @@ export async function handleAdminMcpRequest(
 	const ctx: AdminMcpContext = {
 		db,
 		agent: auth.agent,
+		tokenId: auth.tokenId,
 		config,
 		audit,
 		now,

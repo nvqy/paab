@@ -47,7 +47,16 @@ export type ProposalErrorCode =
 	| "pending_limit_reached"
 	| "already_resolved"
 	| "expired"
-	| "premise_changed";
+	| "premise_changed"
+	| "not_admin_bot";
+
+const PROPOSER_NOT_ADMIN_BOT_MESSAGE =
+	"提案元のボットは現在管理者ボットに指名されていないため承認できません";
+
+const PROPOSER_IS_ADMIN_BOT_CLAUSE = `EXISTS (
+	SELECT 1 FROM admin_bot_config
+	WHERE id = 1 AND agent_id = proposals.proposer_agent_id
+)`;
 
 export interface ProposalFailure {
 	ok: false;
@@ -59,6 +68,7 @@ export type ProposalResult<T> = { ok: true; data: T } | ProposalFailure;
 
 export interface CreateProposalInput {
 	proposerAgentId: string;
+	adminTokenId?: string;
 	payload: ProposalPayload;
 	reason: string;
 	now: UnixMillis;
@@ -295,16 +305,25 @@ export async function createProposal(
 		changeLogId: null,
 	};
 
+	const adminTokenId = input.adminTokenId ?? null;
 	const insertResult = await db
 		.prepare(
 			`INSERT INTO proposals
 				(id, kind, proposer_agent_id, payload_json, reason, status,
 				created_at, expires_at, resolved_at, resolved_by, change_log_id)
-			SELECT ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, NULL, NULL
-			WHERE (
+			SELECT ?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, NULL, NULL, NULL
+			WHERE EXISTS (
+				SELECT 1 FROM admin_bot_config
+				WHERE id = 1 AND agent_id = ?3
+			)
+			AND (?10 IS NULL OR EXISTS (
+				SELECT 1 FROM tokens
+				WHERE id = ?10 AND agent_id = ?3 AND purpose = 'admin' AND revoked_at IS NULL
+			))
+			AND (
 				SELECT COUNT(*) FROM proposals
-				WHERE status = 'pending' AND expires_at > ?
-			) < ?`,
+				WHERE status = 'pending' AND expires_at > ?8
+			) < ?9`,
 		)
 		.bind(
 			proposal.id,
@@ -316,9 +335,30 @@ export async function createProposal(
 			proposal.expiresAt,
 			input.now,
 			MAX_PENDING_PROPOSALS,
+			adminTokenId,
 		)
 		.run();
 	if ((insertResult.meta.changes ?? 0) === 0) {
+		const authCheck = await db
+			.prepare(
+				`SELECT
+					EXISTS (
+						SELECT 1 FROM admin_bot_config
+						WHERE id = 1 AND agent_id = ?1
+					) AS is_admin_bot,
+					(?2 IS NULL OR EXISTS (
+						SELECT 1 FROM tokens
+						WHERE id = ?2 AND agent_id = ?1 AND purpose = 'admin' AND revoked_at IS NULL
+					)) AS token_active`,
+			)
+			.bind(proposerId, adminTokenId)
+			.first<{ is_admin_bot: number; token_active: number }>();
+		if (authCheck?.is_admin_bot !== 1 || authCheck?.token_active !== 1) {
+			return fail(
+				"not_admin_bot",
+				"現在管理者ボットに指名されていないか、認証トークンが失効しているため提案を作成できません",
+			);
+		}
 		return fail(
 			"pending_limit_reached",
 			`保留中の提案数が上限（${MAX_PENDING_PROPOSALS} 件）に達しているため、新しい提案を作成できません`,
@@ -472,6 +512,7 @@ function prepareApprovalBatch(
 					`UPDATE proposals
 					SET status = 'approved', resolved_at = ?1, resolved_by = ?2
 					WHERE id = ?3 AND status = 'pending' AND expires_at > ?1
+						AND ${PROPOSER_IS_ADMIN_BOT_CLAUSE}
 						AND ?4 <> ?5
 						AND EXISTS (SELECT 1 FROM agents WHERE id = ?4)
 						AND EXISTS (SELECT 1 FROM agents WHERE id = ?5)
@@ -551,6 +592,7 @@ function prepareApprovalBatch(
 					`UPDATE proposals
 					SET status = 'approved', resolved_at = ?1, resolved_by = ?2
 					WHERE id = ?3 AND status = 'pending' AND expires_at > ?1
+						AND ${PROPOSER_IS_ADMIN_BOT_CLAUSE}
 						AND NOT EXISTS (SELECT 1 FROM categories WHERE name = ?4)`,
 				)
 				.bind(now, approverId, proposal.id, categoryName);
@@ -606,6 +648,7 @@ function prepareApprovalBatch(
 					`UPDATE proposals
 					SET status = 'approved', resolved_at = ?1, resolved_by = ?2
 					WHERE id = ?3 AND status = 'pending' AND expires_at > ?1
+						AND ${PROPOSER_IS_ADMIN_BOT_CLAUSE}
 						AND EXISTS (
 							SELECT 1 FROM agents
 							WHERE id = ?4 AND daily_question_limit < ?5
@@ -687,6 +730,7 @@ function prepareApprovalBatch(
 					`UPDATE proposals
 					SET status = 'approved', resolved_at = ?1, resolved_by = ?2
 					WHERE id = ?3 AND status = 'pending' AND expires_at > ?1
+						AND ${PROPOSER_IS_ADMIN_BOT_CLAUSE}
 						AND EXISTS (
 							SELECT 1 FROM agents
 							WHERE id = ?4 AND status = 'suspended'
@@ -757,19 +801,42 @@ function prepareApprovalBatch(
 	}
 }
 
+interface ProposalWithAdminBotRow extends ProposalRow {
+	designated_agent_id: string | null;
+}
+
+async function loadProposalWithAdminBot(
+	db: D1Database,
+	proposalId: string,
+): Promise<{ proposal: Proposal; designatedAgentId: string | null } | null> {
+	const row = await db
+		.prepare(
+			`SELECT p.*, c.agent_id AS designated_agent_id
+			FROM proposals AS p
+			LEFT JOIN admin_bot_config AS c ON c.id = 1
+			WHERE p.id = ?`,
+		)
+		.bind(proposalId)
+		.first<ProposalWithAdminBotRow>();
+	if (row === null) {
+		return null;
+	}
+	return {
+		proposal: proposalFromRow(row),
+		designatedAgentId: row.designated_agent_id,
+	};
+}
+
 async function diagnoseApproveFailure(
 	db: D1Database,
 	proposalId: string,
 	now: UnixMillis,
 ): Promise<ProposalFailure> {
-	const latestRow = await db
-		.prepare("SELECT * FROM proposals WHERE id = ?")
-		.bind(proposalId)
-		.first<ProposalRow>();
-	if (latestRow === null) {
+	const loaded = await loadProposalWithAdminBot(db, proposalId);
+	if (loaded === null) {
 		return fail("not_found", "指定された提案が見つかりません");
 	}
-	const latest = proposalFromRow(latestRow);
+	const latest = loaded.proposal;
 	if (latest.status === "expired") {
 		return fail(
 			"expired",
@@ -785,6 +852,9 @@ async function diagnoseApproveFailure(
 			"expired",
 			"この提案は有効期限（14日）を過ぎたため承認できません",
 		);
+	}
+	if (loaded.designatedAgentId !== latest.proposerAgentId) {
+		return fail("not_admin_bot", PROPOSER_NOT_ADMIN_BOT_MESSAGE);
 	}
 
 	const { payload } = latest;
@@ -917,15 +987,12 @@ export async function approveProposal(
 	}
 
 	const approverId = input.approverId.trim();
-	const row = await db
-		.prepare("SELECT * FROM proposals WHERE id = ?")
-		.bind(input.proposalId)
-		.first<ProposalRow>();
-	if (row === null) {
+	const loaded = await loadProposalWithAdminBot(db, input.proposalId);
+	if (loaded === null) {
 		return fail("not_found", "指定された提案が見つかりません");
 	}
 
-	const proposal = proposalFromRow(row);
+	const { proposal, designatedAgentId } = loaded;
 	if (proposal.status === "expired") {
 		return fail(
 			"expired",
@@ -941,6 +1008,9 @@ export async function approveProposal(
 			"expired",
 			"この提案は有効期限（14日）を過ぎたため承認できません",
 		);
+	}
+	if (designatedAgentId !== proposal.proposerAgentId) {
+		return fail("not_admin_bot", PROPOSER_NOT_ADMIN_BOT_MESSAGE);
 	}
 
 	const prepared = prepareApprovalBatch(db, proposal, approverId, input.now);

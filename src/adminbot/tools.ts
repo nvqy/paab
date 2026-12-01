@@ -34,6 +34,7 @@ export const MAX_ADMIN_BODY_AUDIT_LIMIT = AUDIT_WRITE_CHUNK;
 export interface AdminMcpContext {
 	db: D1Database;
 	agent: Agent;
+	tokenId?: string;
 	config: AdminBotConfig;
 	audit: AuditBodyConfig;
 	now: UnixMillis;
