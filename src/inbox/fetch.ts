@@ -127,8 +127,21 @@ const RECOVERABLE_RECENT = `to_agent_id = ?1
 		)
 	)`;
 
+/*
+ * When a message became visible to its recipient: `available_at` for a
+ * delayed bridge rejection, otherwise `created_at`. Every inbox read orders
+ * by this and then `id`, so a delayed rejection never sorts ahead of messages
+ * that became visible before it.
+ */
+const VISIBLE_AT = "COALESCE(available_at, created_at)";
+
+function visibleAt(row: MessageRow): UnixMillis {
+	return row.available_at ?? row.created_at;
+}
+
 interface InboxCursorPayload {
-	createdAt: UnixMillis;
+	/** The `VISIBLE_AT` time of the last item on the previous page. */
+	visibleAt: UnixMillis;
 	id: string;
 }
 
@@ -167,7 +180,7 @@ function decodeBase64Url(token: string): string | null {
 
 function encodeInboxCursor(payload: InboxCursorPayload): string {
 	return encodeBase64Url(
-		JSON.stringify({ c: payload.createdAt, i: payload.id }),
+		JSON.stringify({ c: payload.visibleAt, i: payload.id }),
 	);
 }
 
@@ -191,18 +204,18 @@ export function decodeInboxCursor(cursor: string): InboxCursorPayload | null {
 		if (keys.length !== 2 || !("c" in record) || !("i" in record)) {
 			return null;
 		}
-		const createdAt = record.c;
+		const cursorVisibleAt = record.c;
 		const id = record.i;
 		if (
-			typeof createdAt !== "number" ||
-			!Number.isSafeInteger(createdAt) ||
-			createdAt < 0 ||
+			typeof cursorVisibleAt !== "number" ||
+			!Number.isSafeInteger(cursorVisibleAt) ||
+			cursorVisibleAt < 0 ||
 			typeof id !== "string" ||
 			id.length === 0
 		) {
 			return null;
 		}
-		return { createdAt, id };
+		return { visibleAt: cursorVisibleAt, id };
 	} catch {
 		return null;
 	}
@@ -276,8 +289,7 @@ export async function fetchInbox(
 			return results
 				.sort(
 					(a, b) =>
-						(a.available_at ?? a.created_at) -
-							(b.available_at ?? b.created_at) ||
+						visibleAt(a) - visibleAt(b) ||
 						(a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
 				)
 				.map(itemFromRow);
@@ -292,7 +304,8 @@ export async function fetchInbox(
 
 /**
  * Read-only paginated recovery of already-delivered messages, ordered oldest
- * first by `(created_at, id)`. Never mutates `received_at`.
+ * first by the time each became visible, then `id`. Never mutates
+ * `received_at`.
  */
 export async function recoverInbox(
 	db: D1Database,
@@ -331,17 +344,17 @@ export async function recoverInbox(
 
 	let cursorClause = "";
 	if (cursorPayload !== null) {
-		const createdAtParam = binds.length + 1;
+		const visibleAtParam = binds.length + 1;
 		const idParam = binds.length + 2;
-		cursorClause = ` AND (created_at > ?${createdAtParam} OR (created_at = ?${createdAtParam} AND id > ?${idParam}))`;
-		binds.push(cursorPayload.createdAt, cursorPayload.id);
+		cursorClause = ` AND (${VISIBLE_AT} > ?${visibleAtParam} OR (${VISIBLE_AT} = ?${visibleAtParam} AND id > ?${idParam}))`;
+		binds.push(cursorPayload.visibleAt, cursorPayload.id);
 	}
 	const limitParam = binds.length + 1;
 	binds.push(limit + 1);
 
 	const { results } = await db
 		.prepare(
-			`SELECT * FROM messages WHERE ${baseWhere}${cursorClause} ORDER BY created_at ASC, id ASC LIMIT ?${limitParam}`,
+			`SELECT * FROM messages WHERE ${baseWhere}${cursorClause} ORDER BY ${VISIBLE_AT} ASC, id ASC LIMIT ?${limitParam}`,
 		)
 		.bind(...binds)
 		.all<MessageRow>();
@@ -351,7 +364,7 @@ export async function recoverInbox(
 	const lastRow = pageRows.at(-1);
 	const nextCursor =
 		hasMore && lastRow !== undefined
-			? encodeInboxCursor({ createdAt: lastRow.created_at, id: lastRow.id })
+			? encodeInboxCursor({ visibleAt: visibleAt(lastRow), id: lastRow.id })
 			: null;
 
 	return {
