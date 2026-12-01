@@ -23,7 +23,7 @@ import { findSetCookie, TestCookieJar } from "../helpers/ui-cookies";
 import { MCP_URL } from "../mcp/support";
 
 const OWNER_EMAIL = "owner@example.com";
-const HTTPS_ORIGIN = new URL("https://paab.test");
+const HTTPS_ORIGIN = new URL("https://localhost");
 const HTTP_ORIGIN = new URL("http://localhost:8787");
 
 let db: D1Database;
@@ -302,7 +302,7 @@ describe("Admin UI PRG redirects and flash cookie lifecycle", () => {
 			message: '<script>alert("xss")</script>',
 		});
 		const escapedRes = await handleAdminRequest(
-			new Request("https://paab.test/admin/agents", {
+			new Request("https://localhost/admin/agents", {
 				method: "GET",
 				headers: {
 					Cookie: `${csrfHeader}; ${FLASH_COOKIE_NAME}=${xssFlash}`,
@@ -332,7 +332,7 @@ describe("Admin UI PRG redirects and flash cookie lifecycle", () => {
 			"A".repeat(4000),
 		]) {
 			const res = await handleAdminRequest(
-				new Request("https://paab.test/admin/agents", {
+				new Request("https://localhost/admin/agents", {
 					method: "GET",
 					headers: {
 						Cookie: `${csrfHeader}; ${FLASH_COOKIE_NAME}=${badCookieValue}`,
@@ -662,7 +662,7 @@ describe("GET/HEAD fallback on POST-only admin routes", () => {
 	it("redirects GET and HEAD on every POST-only route to its parent page instead of returning 405", async () => {
 		for (const [path, expectedLocation] of postOnlyExpectations) {
 			const getRes = await handleAdminRequest(
-				new Request(`https://paab.test${path}`, { method: "GET" }),
+				new Request(`https://localhost${path}`, { method: "GET" }),
 				devEnv(),
 				T0,
 			);
@@ -675,7 +675,7 @@ describe("GET/HEAD fallback on POST-only admin routes", () => {
 			);
 
 			const headRes = await handleAdminRequest(
-				new Request(`https://paab.test${path}`, { method: "HEAD" }),
+				new Request(`https://localhost${path}`, { method: "HEAD" }),
 				devEnv(),
 				T0,
 			);
@@ -696,7 +696,7 @@ describe("GET/HEAD fallback on POST-only admin routes", () => {
 		const cookieHeader = `${jar.header()}; ${FLASH_COOKIE_NAME}=${flashValue}`;
 
 		const redirectRes = await handleAdminRequest(
-			new Request("https://paab.test/admin/agents/agent-1/token", {
+			new Request("https://localhost/admin/agents/agent-1/token", {
 				method: "GET",
 				headers: { Cookie: cookieHeader },
 			}),
@@ -707,7 +707,7 @@ describe("GET/HEAD fallback on POST-only admin routes", () => {
 		expect(findSetCookie(redirectRes, FLASH_COOKIE_NAME)).toBeUndefined();
 
 		const headRes = await handleAdminRequest(
-			new Request("https://paab.test/admin/agents", {
+			new Request("https://localhost/admin/agents", {
 				method: "HEAD",
 				headers: { Cookie: cookieHeader },
 			}),
@@ -718,7 +718,7 @@ describe("GET/HEAD fallback on POST-only admin routes", () => {
 		expect(findSetCookie(headRes, FLASH_COOKIE_NAME)).toBeUndefined();
 
 		const getRes = await handleAdminRequest(
-			new Request("https://paab.test/admin/agents", {
+			new Request("https://localhost/admin/agents", {
 				method: "GET",
 				headers: { Cookie: cookieHeader },
 			}),
@@ -733,7 +733,7 @@ describe("GET/HEAD fallback on POST-only admin routes", () => {
 	it("still returns 405 for PUT/DELETE on POST-only routes and POST on GET-only routes", async () => {
 		for (const method of ["PUT", "DELETE"]) {
 			const res = await handleAdminRequest(
-				new Request("https://paab.test/admin/agents/agent-1/token", {
+				new Request("https://localhost/admin/agents/agent-1/token", {
 					method,
 				}),
 				devEnv(),
