@@ -3,6 +3,7 @@ export {
 	type AccessUser,
 	clearJwksCache,
 	JWKS_CACHE_TTL_MS,
+	JWKS_STALE_MAX_AGE_MS,
 	JWKS_UNKNOWN_KID_REFETCH_COOLDOWN_MS,
 	type JwkKey,
 	type JwksDocument,

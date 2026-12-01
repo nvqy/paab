@@ -14,6 +14,7 @@ import {
 	handleAdminRequest,
 	html,
 	JWKS_CACHE_TTL_MS,
+	JWKS_STALE_MAX_AGE_MS,
 	JWKS_UNKNOWN_KID_REFETCH_COOLDOWN_MS,
 	type JwkKey,
 	type JwksFetcher,
@@ -549,11 +550,7 @@ describe("Cloudflare Access JWT verification", () => {
 		expect(fetchJwks).toHaveBeenCalledTimes(1);
 
 		const expiredNow = NOW_MS + JWKS_CACHE_TTL_MS;
-		for (const failingMode of [
-			"network-error",
-			"invalid-payload",
-			"empty-keys",
-		] as const) {
+		for (const failingMode of ["network-error", "invalid-payload"] as const) {
 			mode = failingMode;
 			const fallbackRes = await verifyAccessRequest(
 				adminGet("https://paab.test/admin", {
@@ -569,7 +566,7 @@ describe("Cloudflare Access JWT verification", () => {
 				devMode: false,
 			});
 		}
-		expect(fetchJwks).toHaveBeenCalledTimes(4);
+		expect(fetchJwks).toHaveBeenCalledTimes(3);
 
 		mode = "rotated";
 		const recovered = await verifyAccessRequest(
@@ -581,7 +578,7 @@ describe("Cloudflare Access JWT verification", () => {
 			{ fetchJwks },
 		);
 		expect(recovered.ok).toBe(true);
-		expect(fetchJwks).toHaveBeenCalledTimes(5);
+		expect(fetchJwks).toHaveBeenCalledTimes(4);
 
 		clearJwksCache();
 		let httpCalls = 0;
@@ -709,7 +706,210 @@ describe("Cloudflare Access JWT verification", () => {
 			NOW_MS,
 			{ fetchJwks: emptyKeysFetcher },
 		);
-		expect(emptyKeys).toMatchObject({ ok: false, status: 503 });
+		expect(emptyKeys).toMatchObject({ ok: false, status: 403 });
+	});
+
+	it("fails closed with 503 once stale JWKS cache reaches max age", async () => {
+		let shouldFail = false;
+		const fetchJwks = vi.fn(async () => {
+			if (shouldFail) {
+				throw new Error("upstream outage");
+			}
+			return { keys: [primaryKey.jwk] };
+		});
+
+		const tokenPrimary = await signJwt(primaryKey, {
+			aud: TEST_AUD,
+			exp: NOW_SEC + 7200,
+			email: "owner@example.com",
+			sub: "u1",
+		});
+
+		const primed = await verifyAccessRequest(
+			adminGet("https://paab.test/admin", {
+				"Cf-Access-Jwt-Assertion": tokenPrimary,
+			}),
+			prodEnv(),
+			NOW_MS,
+			{ fetchJwks },
+		);
+		expect(primed.ok).toBe(true);
+
+		shouldFail = true;
+		const justBeforeLimit = await verifyAccessRequest(
+			adminGet("https://paab.test/admin", {
+				"Cf-Access-Jwt-Assertion": tokenPrimary,
+			}),
+			prodEnv(),
+			NOW_MS + JWKS_STALE_MAX_AGE_MS - 1,
+			{ fetchJwks },
+		);
+		expect(justBeforeLimit.ok).toBe(true);
+
+		const atLimit = await verifyAccessRequest(
+			adminGet("https://paab.test/admin", {
+				"Cf-Access-Jwt-Assertion": tokenPrimary,
+			}),
+			prodEnv(),
+			NOW_MS + JWKS_STALE_MAX_AGE_MS,
+			{ fetchJwks },
+		);
+		expect(atLimit).toMatchObject({ ok: false, status: 503 });
+	});
+
+	it("does not fall back to stale keys when JWKS fetch succeeds with an empty key set", async () => {
+		let keys: JwkKey[] = [primaryKey.jwk];
+		const fetchJwks = vi.fn(async () => ({ keys }));
+
+		const tokenPrimary = await signJwt(primaryKey, {
+			aud: TEST_AUD,
+			exp: NOW_SEC + 900,
+			email: "owner@example.com",
+			sub: "u1",
+		});
+
+		const primed = await verifyAccessRequest(
+			adminGet("https://paab.test/admin", {
+				"Cf-Access-Jwt-Assertion": tokenPrimary,
+			}),
+			prodEnv(),
+			NOW_MS,
+			{ fetchJwks },
+		);
+		expect(primed.ok).toBe(true);
+
+		keys = [];
+		const revoked = await verifyAccessRequest(
+			adminGet("https://paab.test/admin", {
+				"Cf-Access-Jwt-Assertion": tokenPrimary,
+			}),
+			prodEnv(),
+			NOW_MS + JWKS_CACHE_TTL_MS,
+			{ fetchJwks },
+		);
+		expect(revoked).toMatchObject({ ok: false, status: 403 });
+
+		// Cached empty key set remains authoritative within TTL without falling back to primaryKey.
+		const stillRevoked = await verifyAccessRequest(
+			adminGet("https://paab.test/admin", {
+				"Cf-Access-Jwt-Assertion": tokenPrimary,
+			}),
+			prodEnv(),
+			NOW_MS + JWKS_CACHE_TTL_MS + 1_000,
+			{ fetchJwks },
+		);
+		expect(stillRevoked).toMatchObject({ ok: false, status: 403 });
+		expect(fetchJwks).toHaveBeenCalledTimes(2);
+	});
+
+	it("deduplicates concurrent JWKS fetches for the same domain and prevents pre-clear repopulation", async () => {
+		let resolveFirst!: (value: unknown) => void;
+		let callCount = 0;
+		const fetchJwks = vi.fn(() => {
+			callCount += 1;
+			if (callCount === 1) {
+				return new Promise((resolve) => {
+					resolveFirst = resolve;
+				});
+			}
+			return Promise.resolve({ keys: [secondaryKey.jwk] });
+		});
+
+		const tokenPrimary = await signJwt(primaryKey, {
+			aud: TEST_AUD,
+			exp: NOW_SEC + 900,
+			email: "owner@example.com",
+			sub: "u1",
+		});
+		const tokenSecondary = await signJwt(secondaryKey, {
+			aud: TEST_AUD,
+			exp: NOW_SEC + 900,
+			email: "owner@example.com",
+			sub: "u1",
+		});
+
+		const p1 = verifyAccessRequest(
+			adminGet("https://paab.test/admin", {
+				"Cf-Access-Jwt-Assertion": tokenPrimary,
+			}),
+			prodEnv(),
+			NOW_MS,
+			{ fetchJwks },
+		);
+		const p2 = verifyAccessRequest(
+			adminGet("https://paab.test/admin", {
+				"Cf-Access-Jwt-Assertion": tokenSecondary,
+			}),
+			prodEnv(),
+			NOW_MS,
+			{ fetchJwks },
+		);
+
+		expect(fetchJwks).toHaveBeenCalledTimes(1);
+		resolveFirst({ keys: [primaryKey.jwk, secondaryKey.jwk] });
+
+		const [r1, r2] = await Promise.all([p1, p2]);
+		expect(r1.ok).toBe(true);
+		expect(r2.ok).toBe(true);
+		expect(fetchJwks).toHaveBeenCalledTimes(1);
+
+		// Concurrent requests on an expired cache also issue only one refresh.
+		const expiredNow = NOW_MS + JWKS_CACHE_TTL_MS;
+		const [r3, r4] = await Promise.all([
+			verifyAccessRequest(
+				adminGet("https://paab.test/admin", {
+					"Cf-Access-Jwt-Assertion": tokenSecondary,
+				}),
+				prodEnv(),
+				expiredNow,
+				{ fetchJwks },
+			),
+			verifyAccessRequest(
+				adminGet("https://paab.test/admin", {
+					"Cf-Access-Jwt-Assertion": tokenSecondary,
+				}),
+				prodEnv(),
+				expiredNow,
+				{ fetchJwks },
+			),
+		]);
+		expect(r3.ok).toBe(true);
+		expect(r4.ok).toBe(true);
+		expect(fetchJwks).toHaveBeenCalledTimes(2);
+
+		// Clearing the cache while a fetch is in flight prevents pre-clear keys from repopulating it.
+		let resolveCleared!: (value: unknown) => void;
+		const clearedFetcher = vi.fn(() => {
+			if (clearedFetcher.mock.calls.length === 1) {
+				return new Promise((resolve) => {
+					resolveCleared = resolve;
+				});
+			}
+			return Promise.resolve({ keys: [secondaryKey.jwk] });
+		});
+
+		const inFlightBeforeClear = verifyAccessRequest(
+			adminGet("https://paab.test/admin", {
+				"Cf-Access-Jwt-Assertion": tokenPrimary,
+			}),
+			prodEnv(),
+			NOW_MS,
+			{ fetchJwks: clearedFetcher },
+		);
+		clearJwksCache(clearedFetcher);
+		resolveCleared({ keys: [primaryKey.jwk] });
+		expect((await inFlightBeforeClear).ok).toBe(true);
+
+		const afterClear = await verifyAccessRequest(
+			adminGet("https://paab.test/admin", {
+				"Cf-Access-Jwt-Assertion": tokenPrimary,
+			}),
+			prodEnv(),
+			NOW_MS,
+			{ fetchJwks: clearedFetcher },
+		);
+		expect(afterClear).toMatchObject({ ok: false, status: 403 });
+		expect(clearedFetcher).toHaveBeenCalledTimes(2);
 	});
 
 	it("rejects missing header, expired, not-yet-valid, wrong aud, bad alg, and tampered signature with 403", async () => {

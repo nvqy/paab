@@ -42,6 +42,7 @@ export interface VerifyAccessOptions {
 
 export const JWKS_CACHE_TTL_MS = 5 * 60 * 1000;
 export const JWKS_UNKNOWN_KID_REFETCH_COOLDOWN_MS = 60 * 1000;
+export const JWKS_STALE_MAX_AGE_MS = 60 * 60 * 1000;
 const BASE64URL_PATTERN = /^[A-Za-z0-9_-]+$/;
 const HOSTNAME_LABEL = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
 const TEAM_DOMAIN_PATTERN = new RegExp(
@@ -52,8 +53,20 @@ const LOOPBACK_DEV_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 interface CachedJwks {
 	fetchedAt: UnixMillis;
+	generation: number;
 	keysByKid: Map<string, CryptoKey>;
 	lastUnknownKidRefetchAt: UnixMillis | null;
+}
+
+interface InFlightJwksFetch {
+	generation: number;
+	promise: Promise<Map<string, CryptoKey> | null>;
+}
+
+interface FetcherJwksState {
+	cache: Map<string, CachedJwks>;
+	inFlight: Map<string, InFlightJwksFetch>;
+	nextGeneration: number;
 }
 
 type KeyResolution =
@@ -61,8 +74,8 @@ type KeyResolution =
 	| { kind: "missing" }
 	| { kind: "fetch_failed" };
 
-// Key cache per fetcher function so custom test fetchers stay isolated without disabling cache tests.
-const jwksCacheByFetcher = new WeakMap<JwksFetcher, Map<string, CachedJwks>>();
+// Key state per fetcher function so custom test fetchers stay isolated without disabling cache tests.
+const jwksStateByFetcher = new WeakMap<JwksFetcher, FetcherJwksState>();
 
 async function defaultFetchJwks(jwksUrl: string): Promise<unknown> {
 	const response = await fetch(jwksUrl, {
@@ -75,7 +88,7 @@ async function defaultFetchJwks(jwksUrl: string): Promise<unknown> {
 }
 
 export function clearJwksCache(fetcher: JwksFetcher = defaultFetchJwks): void {
-	jwksCacheByFetcher.delete(fetcher);
+	jwksStateByFetcher.delete(fetcher);
 }
 
 export function normalizeTeamDomain(raw: string): string | null {
@@ -250,13 +263,17 @@ function parseAccessJwt(token: string): ParsedAccessJwt | null {
 	};
 }
 
-function getFetcherCache(fetcher: JwksFetcher): Map<string, CachedJwks> {
-	let cache = jwksCacheByFetcher.get(fetcher);
-	if (cache === undefined) {
-		cache = new Map();
-		jwksCacheByFetcher.set(fetcher, cache);
+function getFetcherState(fetcher: JwksFetcher): FetcherJwksState {
+	let state = jwksStateByFetcher.get(fetcher);
+	if (state === undefined) {
+		state = {
+			cache: new Map(),
+			inFlight: new Map(),
+			nextGeneration: 0,
+		};
+		jwksStateByFetcher.set(fetcher, state);
 	}
-	return cache;
+	return state;
 }
 
 async function importJwks(
@@ -305,7 +322,9 @@ async function importJwks(
 			// Skip malformed or unsupported keys so other valid keys in the set still load.
 		}
 	}
-	return keysByKid.size > 0 ? keysByKid : null;
+	// Return an empty Map (not null) for a valid JWKS document with zero usable RS256 keys
+	// so revoked/empty key sets replace cached keys instead of triggering stale fallback.
+	return keysByKid;
 }
 
 function latestTimestamp(
@@ -333,13 +352,37 @@ async function fetchAndImportJwks(
 	}
 }
 
+function getOrStartJwksFetch(
+	state: FetcherJwksState,
+	jwksUrl: string,
+	fetcher: JwksFetcher,
+): InFlightJwksFetch {
+	const existing = state.inFlight.get(jwksUrl);
+	if (existing !== undefined) {
+		return existing;
+	}
+	const generation = state.nextGeneration + 1;
+	state.nextGeneration = generation;
+	const inFlight: InFlightJwksFetch = {
+		generation,
+		promise: fetchAndImportJwks(jwksUrl, fetcher).finally(() => {
+			if (state.inFlight.get(jwksUrl) === inFlight) {
+				state.inFlight.delete(jwksUrl);
+			}
+		}),
+	};
+	state.inFlight.set(jwksUrl, inFlight);
+	return inFlight;
+}
+
 async function resolvePublicKey(
 	jwksUrl: string,
 	kid: string,
 	now: UnixMillis,
 	fetcher: JwksFetcher,
 ): Promise<KeyResolution> {
-	const cache = getFetcherCache(fetcher);
+	const state = getFetcherState(fetcher);
+	const { cache } = state;
 	const cached = cache.get(jwksUrl);
 	const isFresh =
 		cached !== undefined && now - cached.fetchedAt < JWKS_CACHE_TTL_MS;
@@ -359,30 +402,45 @@ async function resolvePublicKey(
 		cached.lastUnknownKidRefetchAt = now;
 	}
 
-	const keysByKid = await fetchAndImportJwks(jwksUrl, fetcher);
+	const inFlight = getOrStartJwksFetch(state, jwksUrl, fetcher);
+	const keysByKid = await inFlight.promise;
 	if (keysByKid === null) {
-		const fallback = cache.get(jwksUrl) ?? cached;
-		const staleKey = fallback?.keysByKid.get(kid);
-		if (staleKey !== undefined) {
-			return { kind: "found", key: staleKey };
+		const fallback =
+			jwksStateByFetcher.get(fetcher) === state
+				? (cache.get(jwksUrl) ?? cached)
+				: undefined;
+		if (
+			fallback !== undefined &&
+			now - fallback.fetchedAt < JWKS_STALE_MAX_AGE_MS
+		) {
+			const staleKey = fallback.keysByKid.get(kid);
+			if (staleKey !== undefined) {
+				return { kind: "found", key: staleKey };
+			}
 		}
 		return { kind: "fetch_failed" };
 	}
 
 	const key = keysByKid.get(kid);
-	const latest = cache.get(jwksUrl);
-	const lastUnknownKidRefetchAt = latestTimestamp(
-		isFresh || key === undefined ? now : null,
-		latest?.lastUnknownKidRefetchAt ?? null,
-	);
-	if (latest === undefined || now >= latest.fetchedAt) {
-		cache.set(jwksUrl, {
-			fetchedAt: now,
-			keysByKid,
-			lastUnknownKidRefetchAt,
-		});
-	} else {
-		latest.lastUnknownKidRefetchAt = lastUnknownKidRefetchAt;
+	if (jwksStateByFetcher.get(fetcher) === state) {
+		const latest = cache.get(jwksUrl);
+		const lastUnknownKidRefetchAt = latestTimestamp(
+			isFresh || key === undefined ? now : null,
+			latest?.lastUnknownKidRefetchAt ?? null,
+		);
+		if (
+			latest === undefined ||
+			(now >= latest.fetchedAt && inFlight.generation >= latest.generation)
+		) {
+			cache.set(jwksUrl, {
+				fetchedAt: now,
+				generation: inFlight.generation,
+				keysByKid,
+				lastUnknownKidRefetchAt,
+			});
+		} else {
+			latest.lastUnknownKidRefetchAt = lastUnknownKidRefetchAt;
+		}
 	}
 	return key !== undefined ? { kind: "found", key } : { kind: "missing" };
 }
