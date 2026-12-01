@@ -94,6 +94,7 @@ describe("ask", () => {
 		});
 		expect(refused.isError).toBe(true);
 		expect(await messageCount()).toBe(0);
+		expect(await queryAuditLog(world.db)).toEqual([]);
 	});
 
 	it("enforces daily_question_limit atomically across concurrent ask calls", async () => {
@@ -246,10 +247,20 @@ describe("ask", () => {
 		expect(unreadCount(aliceInbox.text)).toBe(0);
 
 		const audits = await queryAuditLog(world.db);
-		expect(audits).toHaveLength(3);
-		for (const entry of audits) {
-			expect(entry.eventType).toBe("question_blocked");
+		const blockedAudits = audits.filter(
+			(entry) => entry.eventType === "question_blocked",
+		);
+		const deliveredAudits = audits.filter(
+			(entry) => entry.eventType === "reply_delivered",
+		);
+		expect(audits).toHaveLength(6);
+		expect(blockedAudits).toHaveLength(3);
+		for (const entry of blockedAudits) {
 			expect(entry.reasonCode).toBe("daily_limit_exceeded");
+		}
+		expect(deliveredAudits).toHaveLength(3);
+		for (const entry of deliveredAudits) {
+			expect(ids).toContain(entry.messageId);
 		}
 	});
 

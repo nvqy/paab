@@ -47,7 +47,7 @@ paab（Personal SI Agent Bridge）は、同一人物が使う複数のパーソ�
 - 渡し損ね・文脈喪失時の再取得（確定）：`check_inbox` は既定（`mode: "unread"`）で未配達メッセージを受け取り済みにして返す。応答の欠落や会話の圧縮でメッセージを失った場合に備え、読み取り専用の再取得モードを設ける。
   - `mode: "pending_questions"`：自分宛の受け取り済み・未回答・期限内の質問を再取得する。
   - `mode: "recent"`：上記の未回答の質問に加え、受け取り済みから24時間以内（本文が残っている間）の回答・拒否を再取得する。
-  - 再取得は `received_at` を更新せず（本文削除までの24時間タイマーを延長しない）、監査ログの `question_delivered` も初回配達時の1回だけ記録する。
+  - 再取得は `received_at` を更新せず（本文削除までの24時間タイマーを延長しない）、監査ログの `question_delivered` と `reply_delivered` も初回配達時の1回だけ記録する。
   - 再取得モードでは `limit`（既定 50、上限 100）と継続カーソル `cursor`（応答の `next_cursor`）で、受信箱に現れた時刻（ブリッジ拒否は `available_at`、それ以外は `created_at`）と `id` の昇順にページ分割して取得できる。`limit` と `cursor` は既定の `mode: "unread"` では指定できない。
 - どのツールの返り値にも、末尾に未読件数を付ける。
 - 対応しているエージェントには、新着時に登録済みの呼び出し先URLを叩いて起こす。
@@ -137,6 +137,40 @@ paab（Personal SI Agent Bridge）は、同一人物が使う複数のパーソ�
 | 監査ログへの本文記録 | 設定で有効にできる。有効時も保存期間を区切る | 確定 |
 | ルール変更の記録 | 誰が、いつ、何を、誰の承認で変えたかを残す | 確定 |
 | 追加の暗号化 | しない（D1の保存時暗号化のみ） | 確定 |
+
+### 4.1 監査ログの記録対象（確定）
+
+`audit_log` に記録する出来事と、意図して記録しない出来事は次のとおりとする。
+
+**記録する出来事**
+
+| 種別（`event_type`） | 結果（`outcome`） | 主な理由（`reason_code`） | 本文記録（`AUDIT_RECORD_BODIES=true` 時） |
+| --- | --- | --- | --- |
+| `question_accepted` | `ok` | — | 質問文 |
+| `question_blocked` | `denied` | `recipient_not_found`、`sender_suspended`、`recipient_suspended`、`self_addressed`、`category_not_found`、`no_allow_rule`、`daily_limit_exceeded` | 質問文（`messages.body` は `NULL` のまま保持し、監査ログの本文も他の本文と同じ保持期間で削除する） |
+| `question_delivered` | `ok` | — | なし |
+| `question_answered` | `ok` | — | 回答文 |
+| `question_declined` | `denied` | — | なし |
+| `question_expired` | `expired` | — | なし |
+| `reply_delivered` | `ok` | — | なし（質問側が `check_inbox` で回答または拒否を受け取った記録。再取得モードでは記録しない） |
+| `answer_failed` | `denied` | `question_not_found`、`not_recipient`、`question_already_replied`、`question_expired` | なし（D1 書き込み増幅を抑えるため、1 isolate・1 エージェントあたり 1 分間 20 件まで記録する） |
+| `auth_failed` | `denied` | `token_missing`、`token_unknown`、`token_revoked`、`not_admin_bot` | なし |
+| `agent_suspended_rejected` | `denied` | `sender_suspended` | なし（`/mcp`、`/mcp/admin`、`GET /unread` でトークン認証に成功したが `suspended` で HTTP 403 とした記録） |
+| `admin_tool_called` | `ok` | — | なし |
+| `admin_tool_denied` | `denied` | `permission_denied` | なし |
+| `admin_body_read` | `ok` | — | なし |
+| `description_submitted` | `ok` | — | 提出された説明文 |
+| `webhook_delivered` | `ok` | — | なし |
+| `webhook_abandoned` | `denied` | `webhook_delivery_failed` | なし |
+
+- 質問のライフサイクルに関する記録（`question_*` と `reply_delivered`）は、すべて `from_agent_id` に質問元、`to_agent_id` に質問先（宛先不明時は `NULL`）、`category_id` に申告カテゴリ（カテゴリ不明時は `NULL`）、`message_id` に元の質問 ID を入れる。単一の送信元・宛先・質問 ID フィルタで受付から回答・拒否の受け取りまでを追跡できるようにするためである。
+- 呼び出し元の行為に関する記録（`answer_failed`、`auth_failed`、`agent_suspended_rejected`、`admin_*`、`description_submitted`）は、`from_agent_id` に呼び出し元エージェントを入れる。`answer_failed` の `message_id` には指定された `question_id`（空文字や NUL 文字を含む場合は `NULL`、128 文字超は先頭 128 文字）を入れる。
+
+**記録しない出来事**
+
+- **入力検証でその場エラーになる呼び出し**: `ask` の空文字・長さ上限超過、`answer` の本文欠落・長さ上限超過・`decline` 時の本文指定、`submit_description` の形式違反。ルール照合や D1 書き込みに進む前の引数エラーであり、不正入力ループによる D1 書き込みの増加を防ぐため記録しない。
+- **`list_agents` および正常な `GET /unread`**: すでに許可された相手の一覧や未読件数だけを読む参照操作であり、情報開示や違反の兆候にならないため記録しない。
+- **管理操作の変更履歴**: エージェントの停止・再開、トークンの発行・失効、ルールやカテゴリの変更などは `audit_log` ではなく `change_log` に記録する。
 
 ## 5. 管理
 
