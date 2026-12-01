@@ -47,7 +47,7 @@ paab（Personal SI Agent Bridge）は、同一人物が使う複数のパーソ�
 - 渡し損ね・文脈喪失時の再取得（確定）：`check_inbox` は既定（`mode: "unread"`）で未配達メッセージを受け取り済みにして返す。応答の欠落や会話の圧縮でメッセージを失った場合に備え、読み取り専用の再取得モードを設ける。
   - `mode: "pending_questions"`：自分宛の受け取り済み・未回答・期限内の質問を再取得する。
   - `mode: "recent"`：上記の未回答の質問に加え、受け取り済みから24時間以内（本文が残っている間）の回答・拒否を再取得する。
-  - 再取得は `received_at` を更新せず（本文削除までの24時間タイマーを延長しない）、監査ログの `question_delivered` も初回配達時の1回だけ記録する。
+  - 再取得は `received_at` を更新せず（本文削除までの24時間タイマーを延長しない）、監査ログの `question_delivered` と `reply_delivered` も初回配達時の1回だけ記録する。
   - 再取得モードでは `limit`（既定 50、上限 100）と継続カーソル `cursor`（応答の `next_cursor`）で、受信箱に現れた時刻（ブリッジ拒否は `available_at`、それ以外は `created_at`）と `id` の昇順にページ分割して取得できる。`limit` と `cursor` は既定の `mode: "unread"` では指定できない。
 - どのツールの返り値にも、末尾に未読件数を付ける。
 - 対応しているエージェントには、新着時に登録済みの呼び出し先URLを叩いて起こす。
@@ -152,7 +152,7 @@ paab（Personal SI Agent Bridge）は、同一人物が使う複数のパーソ�
 | `question_answered` | `ok` | — | 回答文 |
 | `question_declined` | `denied` | — | なし |
 | `question_expired` | `expired` | — | なし |
-| `reply_delivered` | `ok` | — | なし（質問側が `check_inbox` で回答または拒否を受け取った記録） |
+| `reply_delivered` | `ok` | — | なし（質問側が `check_inbox` で回答または拒否を受け取った記録。再取得モードでは記録しない） |
 | `answer_failed` | `denied` | `question_not_found`、`not_recipient`、`question_already_replied`、`question_expired` | なし（D1 書き込み増幅を抑えるため、1 isolate・1 エージェントあたり 1 分間 20 件まで記録する） |
 | `auth_failed` | `denied` | `token_missing`、`token_unknown`、`token_revoked`、`not_admin_bot` | なし |
 | `agent_suspended_rejected` | `denied` | `sender_suspended` | なし（`/mcp`、`/mcp/admin`、`GET /unread` でトークン認証に成功したが `suspended` で HTTP 403 とした記録） |

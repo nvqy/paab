@@ -6,6 +6,7 @@ import {
 	queryAuditLog,
 	resetAnswerFailedAuditLimit,
 } from "../../src/audit";
+import { BRIDGE_REJECTION_DELAY_MS } from "../../src/inbox";
 import { ANSWER_MAX_LENGTH, QUESTION_MAX_LENGTH } from "../../src/mcp";
 import type { McpEnv } from "../../src/mcp/config";
 import { DAY_MS, T0 } from "../helpers/fixtures";
@@ -38,7 +39,11 @@ describe("audit log", () => {
 		const aliceLater = await connect(world.alice.token, at(1));
 		const bob = await connect(world.bob.token, at(2));
 		const bobLater = await connect(world.bob.token, at(3));
-		const aliceInbox = await connect(world.alice.token, at(4));
+		// Bridge rejections stay hidden for 60 seconds (design 3.4).
+		const aliceInbox = await connect(
+			world.alice.token,
+			at(1 + BRIDGE_REJECTION_DELAY_MS),
+		);
 		const a = world.alice.agent.id;
 		const b = world.bob.agent.id;
 
@@ -157,16 +162,6 @@ describe("audit log", () => {
 				eventType: "reply_delivered",
 				fromAgentId: a,
 				toAgentId: b,
-				categoryId: world.health.id,
-				messageId: blockedId,
-				outcome: "ok",
-				reasonCode: null,
-				body: null,
-			},
-			{
-				eventType: "reply_delivered",
-				fromAgentId: a,
-				toAgentId: b,
 				categoryId: schedule,
 				messageId: answeredId,
 				outcome: "ok",
@@ -179,6 +174,16 @@ describe("audit log", () => {
 				toAgentId: b,
 				categoryId: schedule,
 				messageId: declinedId,
+				outcome: "ok",
+				reasonCode: null,
+				body: null,
+			},
+			{
+				eventType: "reply_delivered",
+				fromAgentId: a,
+				toAgentId: b,
+				categoryId: world.health.id,
+				messageId: blockedId,
 				outcome: "ok",
 				reasonCode: null,
 				body: null,
@@ -209,7 +214,10 @@ describe("audit log", () => {
 			question: "Hello?",
 		});
 		const blockedId = questionIdOf(blocked.text);
-		await call(alice, "check_inbox");
+		const aliceLater = await connect(world.alice.token, {
+			now: T0 + BRIDGE_REJECTION_DELAY_MS,
+		});
+		await call(aliceLater, "check_inbox");
 
 		const rows = await queryAuditLog(world.db);
 		expect(
@@ -427,6 +435,35 @@ describe("audit log", () => {
 		);
 		expect(delivered).toHaveLength(1);
 		expect(delivered[0]?.messageId).toBe(questionId);
+	});
+
+	it("logs reply_delivered once even when recovery modes re-fetch answers and rejections", async () => {
+		const alice = await connect(world.alice.token, { now: T0 });
+		const bob = await connect(world.bob.token, { now: T0 + 1 });
+		const aliceInbox = await connect(world.alice.token, { now: T0 + 2 });
+		const answeredId = await askBob(alice, "When are you free?");
+		const declinedId = await askBob(alice, "Where are you?");
+		await call(bob, "check_inbox");
+		await call(bob, "answer", {
+			question_id: answeredId,
+			action: "answer",
+			text: "Tuesday.",
+		});
+		await call(bob, "answer", { question_id: declinedId, action: "decline" });
+
+		await call(aliceInbox, "check_inbox");
+		const recent = await call(aliceInbox, "check_inbox", { mode: "recent" });
+		expect(recent.text).toContain(answeredId);
+		expect(recent.text).toContain(declinedId);
+		await call(aliceInbox, "check_inbox", { mode: "recent", limit: 1 });
+		await call(aliceInbox, "check_inbox", { mode: "pending_questions" });
+
+		const delivered = (await queryAuditLog(world.db)).filter(
+			(row) => row.eventType === "reply_delivered",
+		);
+		expect(delivered.map((row) => row.messageId).sort()).toEqual(
+			[answeredId, declinedId].sort(),
+		);
 	});
 
 	it("bounds answer_failed audit writes per agent per isolate window without affecting tool errors or other agents", async () => {
