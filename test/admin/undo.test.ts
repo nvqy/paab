@@ -971,4 +971,178 @@ describe("revertAdminBotChange", () => {
 				?.revertedAt,
 		).toBeNull();
 	});
+
+	it("returns already_reverted when a concurrent undo finishes before pre-check across actions", async () => {
+		const grok = await seedAgent(db, {
+			name: "grok",
+			description: "bio",
+			dailyQuestionLimit: 30,
+		});
+		const muse = await seedAgent(db, { name: "muse" });
+		const schedule = await seedCategory(db, { name: "schedule" });
+
+		// 1. agent_updated (daily limit 30 -> 20)
+		const lowered = await updateAgent(db, {
+			agentId: grok.id,
+			dailyQuestionLimit: 20,
+			actor: BOT,
+			now: T0 + 1,
+		});
+		if (!lowered.ok || lowered.changeId === null) {
+			throw new Error("lowered failed");
+		}
+		const racedLimitDb = interceptNthBatch(db, 1, async () => {
+			const winner = await revertAdminBotChange(db, {
+				changeId: lowered.changeId,
+				actor: OWNER,
+				now: T0 + 2,
+			});
+			expect(winner.ok).toBe(true);
+		});
+		expect(
+			await revertAdminBotChange(racedLimitDb, {
+				changeId: lowered.changeId,
+				actor: OWNER,
+				now: T0 + 3,
+			}),
+		).toMatchObject({ ok: false, code: "already_reverted" });
+		expect((await loadAgent(grok.id))?.dailyQuestionLimit).toBe(30);
+		expect(
+			(await queryChangeLog(db)).filter(
+				(e) => e.action === "change_reverted" && e.targetId === grok.id,
+			),
+		).toHaveLength(1);
+
+		// 2. agent_suspended
+		const suspended = await suspendAgent(db, {
+			agentId: grok.id,
+			actor: BOT,
+			now: T0 + 4,
+		});
+		if (!suspended.ok) throw new Error("suspend failed");
+		const racedSuspendDb = interceptNthBatch(db, 1, async () => {
+			const winner = await revertAdminBotChange(db, {
+				changeId: suspended.changeId,
+				actor: OWNER,
+				now: T0 + 5,
+			});
+			expect(winner.ok).toBe(true);
+		});
+		expect(
+			await revertAdminBotChange(racedSuspendDb, {
+				changeId: suspended.changeId,
+				actor: OWNER,
+				now: T0 + 6,
+			}),
+		).toMatchObject({ ok: false, code: "already_reverted" });
+
+		// 3. allow_rule_revoked
+		await grantAllowRule(db, {
+			fromAgentId: muse.id,
+			toAgentId: grok.id,
+			categoryId: schedule.id,
+			actor: OWNER,
+			now: T0 + 7,
+		});
+		const revoked = await revokeAllowRule(db, {
+			fromAgentId: muse.id,
+			toAgentId: grok.id,
+			categoryId: schedule.id,
+			actor: BOT,
+			now: T0 + 8,
+		});
+		if (!revoked.ok) throw new Error("revoke failed");
+		const racedRuleDb = interceptNthBatch(db, 1, async () => {
+			const winner = await revertAdminBotChange(db, {
+				changeId: revoked.changeId,
+				actor: OWNER,
+				now: T0 + 9,
+			});
+			expect(winner.ok).toBe(true);
+		});
+		expect(
+			await revertAdminBotChange(racedRuleDb, {
+				changeId: revoked.changeId,
+				actor: OWNER,
+				now: T0 + 10,
+			}),
+		).toMatchObject({ ok: false, code: "already_reverted" });
+
+		// 4. category_created
+		const createdCat = await createCategory(db, {
+			name: "temp-cat",
+			actor: BOT,
+			now: T0 + 11,
+		});
+		if (!createdCat.ok) throw new Error("createCategory failed");
+		const racedCatDb = interceptNthBatch(db, 1, async () => {
+			const winner = await revertAdminBotChange(db, {
+				changeId: createdCat.changeId,
+				actor: OWNER,
+				now: T0 + 12,
+			});
+			expect(winner.ok).toBe(true);
+		});
+		expect(
+			await revertAdminBotChange(racedCatDb, {
+				changeId: createdCat.changeId,
+				actor: OWNER,
+				now: T0 + 13,
+			}),
+		).toMatchObject({ ok: false, code: "already_reverted" });
+	});
+
+	it("records live before/after snapshots in change_reverted when unrelated fields changed", async () => {
+		const grok = await seedAgent(db, {
+			name: "grok",
+			description: "old",
+			dailyQuestionLimit: 30,
+		});
+
+		const lowered = await updateAgent(db, {
+			agentId: grok.id,
+			dailyQuestionLimit: 20,
+			actor: BOT,
+			now: T0 + 1,
+		});
+		if (!lowered.ok || lowered.changeId === null) {
+			throw new Error("lowered failed");
+		}
+
+		const descUpdated = await updateAgent(db, {
+			agentId: grok.id,
+			description: "new",
+			actor: OWNER,
+			now: T0 + 2,
+		});
+		if (!descUpdated.ok) throw new Error("descUpdated failed");
+
+		const reverted = await revertAdminBotChange(db, {
+			changeId: lowered.changeId,
+			actor: OWNER,
+			now: T0 + 3,
+		});
+		expect(reverted.ok).toBe(true);
+		if (!reverted.ok) return;
+
+		expect(await loadAgent(grok.id)).toMatchObject({
+			description: "new",
+			dailyQuestionLimit: 30,
+		});
+
+		const revertEntry = (await queryChangeLog(db)).find(
+			(e) => e.id === reverted.changeId,
+		);
+		expect(revertEntry).toBeDefined();
+		expect(JSON.parse(revertEntry?.beforeJson ?? "null")).toMatchObject({
+			id: grok.id,
+			description: "new",
+			dailyQuestionLimit: 20,
+		});
+		expect(JSON.parse(revertEntry?.afterJson ?? "null")).toMatchObject({
+			id: grok.id,
+			description: "new",
+			dailyQuestionLimit: 30,
+		});
+	});
 });

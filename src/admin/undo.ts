@@ -253,10 +253,20 @@ interface SqlCondition {
 	binds: unknown[];
 }
 
+interface RevertLogSnapshotSql {
+	fromSql: string;
+	whereSql: string;
+	beforeExpr: string;
+	afterExpr: string;
+	exprBinds: unknown[];
+	whereBinds: unknown[];
+}
+
 type PreparedRestore =
 	| {
 			ok: true;
 			precondition: SqlCondition;
+			logSnapshot?: RevertLogSnapshotSql;
 			buildStatements: (
 				claimSql: string,
 				claimTag: number,
@@ -266,6 +276,16 @@ type PreparedRestore =
 			};
 	  }
 	| UndoFailure;
+
+const LIVE_AGENT_JSON_EXPR = `json_object(
+	'id', a.id,
+	'ownerId', a.owner_id,
+	'name', a.name,
+	'description', a.description,
+	'status', a.status,
+	'dailyQuestionLimit', a.daily_question_limit,
+	'createdAt', a.created_at
+)`;
 
 const REVERT_CLAIM_SQL =
 	"EXISTS (SELECT 1 FROM change_log WHERE action = 'change_reverted' AND reverted_at = ?)";
@@ -391,6 +411,22 @@ async function prepareAgentRestore(
 					AND EXISTS (SELECT 1 FROM agents WHERE id = ? AND status = ?)`,
 				binds: [...newerConflict.binds, current.id, expectedStatus],
 			},
+			logSnapshot: {
+				fromSql: "FROM agents AS a",
+				whereSql: "a.id = ?",
+				beforeExpr: LIVE_AGENT_JSON_EXPR,
+				afterExpr: `json_object(
+					'id', a.id,
+					'ownerId', a.owner_id,
+					'name', a.name,
+					'description', a.description,
+					'status', ?,
+					'dailyQuestionLimit', a.daily_question_limit,
+					'createdAt', a.created_at
+				)`,
+				exprBinds: [prevStatus],
+				whereBinds: [current.id],
+			},
 			buildStatements: (claimSql, claimTag) => ({
 				restore: db
 					.prepare(
@@ -417,6 +453,9 @@ async function prepareAgentRestore(
 	const whereClauses: string[] = [];
 	const whereBinds: (string | number)[] = [];
 	let duplicateNameGuard: string | null = null;
+	let nextNameValue: string | null = null;
+	let nextDescriptionValue: string | null = null;
+	let nextLimitValue: number | null = null;
 
 	if (fieldsToRestore.has("name")) {
 		const rawName = snapshot.name;
@@ -452,6 +491,7 @@ async function prepareAgentRestore(
 			}
 			duplicateNameGuard = nextName;
 		}
+		nextNameValue = nextName;
 		setClauses.push("name = ?");
 		setBinds.push(nextName);
 		whereClauses.push("name = ?");
@@ -483,6 +523,7 @@ async function prepareAgentRestore(
 		if (nextDescription === null) {
 			return undoFail("invalid_input", "変更前の説明文が不正です");
 		}
+		nextDescriptionValue = nextDescription;
 		setClauses.push("description = ?");
 		setBinds.push(nextDescription);
 		whereClauses.push("description = ?");
@@ -509,6 +550,7 @@ async function prepareAgentRestore(
 		if (!limitCheck.ok) {
 			return undoFail("invalid_input", limitCheck.message);
 		}
+		nextLimitValue = limitCheck.value;
 		setClauses.push("daily_question_limit = ?");
 		setBinds.push(limitCheck.value);
 		whereClauses.push("daily_question_limit = ?");
@@ -536,12 +578,63 @@ async function prepareAgentRestore(
 		preconditionBinds.push(duplicateNameGuard, current.id);
 	}
 
+	let logSnapshot: RevertLogSnapshotSql;
+	if (
+		entry.action === "description_approved" &&
+		nextDescriptionValue !== null
+	) {
+		logSnapshot = {
+			fromSql: "FROM agents AS a",
+			whereSql: "a.id = ?",
+			beforeExpr:
+				"json_object('agentId', a.id, 'name', a.name, 'description', a.description)",
+			afterExpr:
+				"json_object('agentId', a.id, 'name', a.name, 'description', ?)",
+			exprBinds: [nextDescriptionValue],
+			whereBinds: [current.id],
+		};
+	} else {
+		const afterBinds: unknown[] = [];
+		let afterNameExpr = "a.name";
+		if (nextNameValue !== null) {
+			afterBinds.push(nextNameValue);
+			afterNameExpr = "?";
+		}
+		let afterDescExpr = "a.description";
+		if (nextDescriptionValue !== null) {
+			afterBinds.push(nextDescriptionValue);
+			afterDescExpr = "?";
+		}
+		let afterLimitExpr = "a.daily_question_limit";
+		if (nextLimitValue !== null) {
+			afterBinds.push(nextLimitValue);
+			afterLimitExpr = "CAST(? AS INTEGER)";
+		}
+		logSnapshot = {
+			fromSql: "FROM agents AS a",
+			whereSql: "a.id = ?",
+			beforeExpr: LIVE_AGENT_JSON_EXPR,
+			afterExpr: `json_object(
+				'id', a.id,
+				'ownerId', a.owner_id,
+				'name', ${afterNameExpr},
+				'description', ${afterDescExpr},
+				'status', a.status,
+				'dailyQuestionLimit', ${afterLimitExpr},
+				'createdAt', a.created_at
+			)`,
+			exprBinds: afterBinds,
+			whereBinds: [current.id],
+		};
+	}
+
 	return {
 		ok: true,
 		precondition: {
 			sql: preconditionClauses.join("\n\t\t\tAND "),
 			binds: preconditionBinds,
 		},
+		logSnapshot,
 		buildStatements: (claimSql, claimTag) => ({
 			restore: db
 				.prepare(
@@ -898,6 +991,13 @@ export async function revertAdminBotChange(
 		ctx.value.now,
 	);
 	if (!prepared.ok) {
+		const latest = await db
+			.prepare("SELECT reverted_at FROM change_log WHERE id = ?")
+			.bind(entry.id)
+			.first<{ reverted_at: number | null }>();
+		if (latest !== null && latest.reverted_at !== null) {
+			return undoFail("already_reverted", "この変更はすでに元に戻されています");
+		}
 		return prepared;
 	}
 
@@ -910,27 +1010,55 @@ export async function revertAdminBotChange(
 	// The new `change_reverted` row holds `-entry.id` in `reverted_at` only
 	// inside this transaction so every later statement in the batch can verify
 	// that this transaction (and not a concurrent one) claimed the revert.
-	const insertRevertLogStmt = db
-		.prepare(
-			`INSERT INTO change_log
-				(occurred_at, actor_type, actor_id, approver_id, action,
-				target_type, target_id, before_json, after_json, reverted_at)
-			SELECT ?, 'owner', ?, ?, 'change_reverted', ?, ?, ?, ?, ?
-			WHERE EXISTS (SELECT 1 FROM change_log WHERE id = ? AND reverted_at IS NULL)
-				AND ${prepared.precondition.sql}`,
-		)
-		.bind(
-			ctx.value.now,
-			ctx.value.actorId,
-			ctx.value.approverId,
-			entry.targetType,
-			entry.targetId,
-			entry.afterJson,
-			entry.beforeJson,
-			claimTag,
-			entry.id,
-			...prepared.precondition.binds,
-		);
+	const insertRevertLogStmt =
+		prepared.logSnapshot !== undefined
+			? db
+					.prepare(
+						`INSERT INTO change_log
+							(occurred_at, actor_type, actor_id, approver_id, action,
+							target_type, target_id, before_json, after_json, reverted_at)
+						SELECT ?, 'owner', ?, ?, 'change_reverted', ?, ?,
+							${prepared.logSnapshot.beforeExpr},
+							${prepared.logSnapshot.afterExpr},
+							?
+						${prepared.logSnapshot.fromSql}
+						WHERE ${prepared.logSnapshot.whereSql}
+							AND EXISTS (SELECT 1 FROM change_log WHERE id = ? AND reverted_at IS NULL)
+							AND ${prepared.precondition.sql}`,
+					)
+					.bind(
+						ctx.value.now,
+						ctx.value.actorId,
+						ctx.value.approverId,
+						entry.targetType,
+						entry.targetId,
+						...prepared.logSnapshot.exprBinds,
+						claimTag,
+						...prepared.logSnapshot.whereBinds,
+						entry.id,
+						...prepared.precondition.binds,
+					)
+			: db
+					.prepare(
+						`INSERT INTO change_log
+							(occurred_at, actor_type, actor_id, approver_id, action,
+							target_type, target_id, before_json, after_json, reverted_at)
+						SELECT ?, 'owner', ?, ?, 'change_reverted', ?, ?, ?, ?, ?
+						WHERE EXISTS (SELECT 1 FROM change_log WHERE id = ? AND reverted_at IS NULL)
+							AND ${prepared.precondition.sql}`,
+					)
+					.bind(
+						ctx.value.now,
+						ctx.value.actorId,
+						ctx.value.approverId,
+						entry.targetType,
+						entry.targetId,
+						entry.afterJson,
+						entry.beforeJson,
+						claimTag,
+						entry.id,
+						...prepared.precondition.binds,
+					);
 	const markRevertedStmt = db
 		.prepare(
 			`UPDATE change_log
