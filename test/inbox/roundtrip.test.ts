@@ -3,7 +3,10 @@ import {
 	answerQuestion,
 	countUnread,
 	fetchInbox,
+	INBOX_RECOVERY_MAX_LIMIT,
+	InvalidInboxCursorError,
 	QUESTION_TTL_MS,
+	recoverInbox,
 	runInboxMaintenance,
 } from "../../src/inbox";
 import { DAY_MS, HOUR_MS, T0 } from "../helpers/fixtures";
@@ -277,5 +280,93 @@ describe("recovering delivered messages", () => {
 		await runInboxMaintenance(db, atCutoff);
 		expect((await getRow(db, answerRes.replyId)).body).toBeNull();
 		expect(await fetchInbox(db, asker.id, atCutoff, "recent")).toEqual([]);
+	});
+
+	it("paginates pending_questions and recent without gaps or duplicates across same-timestamp boundaries", async () => {
+		const { responder } = world;
+		// Create 5 questions that all share the exact same created_at timestamp,
+		// plus 1 earlier and 1 later, so page boundaries split the same-timestamp group.
+		const earlier = await ask(world, T0, "Q-early");
+		const sameTime = await Promise.all(
+			[1, 2, 3, 4, 5].map((i) => ask(world, T0 + 100, `Q-tie-${i}`)),
+		);
+		const later = await ask(world, T0 + 200, "Q-late");
+
+		const deliveredAt = T0 + HOUR_MS;
+		await fetchInbox(db, responder.id, deliveredAt, "unread");
+
+		const expectedIds = [
+			earlier.questionId,
+			...sameTime.map((q) => q.questionId).sort(),
+			later.questionId,
+		];
+
+		for (const mode of ["pending_questions", "recent"] as const) {
+			const collected: string[] = [];
+			let cursor: string | undefined;
+			let pages = 0;
+			while (true) {
+				const page = await recoverInbox(
+					db,
+					responder.id,
+					T0 + 2 * HOUR_MS,
+					mode,
+					{
+						limit: 2,
+						cursor,
+					},
+				);
+				pages++;
+				expect(page.items.length).toBeLessThanOrEqual(2);
+				collected.push(...page.items.map((item) => item.id));
+				if (page.nextCursor === null) {
+					break;
+				}
+				cursor = page.nextCursor;
+			}
+			expect(pages).toBe(4);
+			expect(collected).toEqual(expectedIds);
+		}
+
+		// Exact multiple of limit: 7 items with limit 7 returns nextCursor: null.
+		const singlePage = await recoverInbox(
+			db,
+			responder.id,
+			T0 + 2 * HOUR_MS,
+			"pending_questions",
+			{ limit: 7 },
+		);
+		expect(singlePage.items.map((item) => item.id)).toEqual(expectedIds);
+		expect(singlePage.nextCursor).toBeNull();
+
+		// Pagination never mutates received_at.
+		for (const id of expectedIds) {
+			expect((await getRow(db, id)).received_at).toBe(deliveredAt);
+		}
+	});
+
+	it("rejects out-of-range limits and malformed cursors in recoverInbox", async () => {
+		const { responder } = world;
+		for (const badLimit of [0, -1, 1.5, INBOX_RECOVERY_MAX_LIMIT + 1]) {
+			await expect(
+				recoverInbox(db, responder.id, T0, "pending_questions", {
+					limit: badLimit,
+				}),
+			).rejects.toThrow(RangeError);
+		}
+
+		const badCursors = [
+			"",
+			"not valid base64!",
+			btoa("not json"),
+			btoa(JSON.stringify({ c: -1, i: "abc" })),
+			btoa(JSON.stringify({ c: 123, i: "" })),
+			btoa(JSON.stringify({ c: 123, i: "abc", extra: true })),
+		];
+		for (const badCursor of badCursors) {
+			await expect(
+				recoverInbox(db, responder.id, T0, "recent", { cursor: badCursor }),
+			).rejects.toThrow(InvalidInboxCursorError);
+		}
 	});
 });

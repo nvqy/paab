@@ -324,6 +324,94 @@ describe("check_inbox", () => {
 		expect(withoutFooter(afterPurge.text)).toBe("no recoverable messages");
 	});
 
+	it("paginates recovery modes with limit and next_cursor without mutating received_at or audit log", async () => {
+		// All 4 questions share the exact same timestamp T0 so page boundaries split ties by id.
+		const alice = await connect(world.alice.token, { now: T0 });
+		const deliveredAt = T0 + HOUR_MS;
+		const bob = await connect(world.bob.token, { now: deliveredAt });
+
+		const ids = [
+			await askBob(alice, "Q1"),
+			await askBob(alice, "Q2"),
+			await askBob(alice, "Q3"),
+			await askBob(alice, "Q4"),
+		].sort();
+
+		await call(bob, "check_inbox");
+		const deliveredBefore = (await queryAuditLog(world.db)).filter(
+			(row) => row.eventType === "question_delivered",
+		);
+		expect(deliveredBefore).toHaveLength(4);
+
+		const bobLater = await connect(world.bob.token, { now: T0 + 2 * HOUR_MS });
+		const collected: string[] = [];
+		let cursor: string | undefined;
+		let pages = 0;
+		while (true) {
+			const res = await call(bobLater, "check_inbox", {
+				mode: "pending_questions",
+				limit: 2,
+				...(cursor !== undefined ? { cursor } : {}),
+			});
+			expect(res.isError).toBe(false);
+			pages++;
+			for (const block of inboxBlocks(res.text)) {
+				const match = /^question_id: (\S+)$/m.exec(block);
+				if (match?.[1]) {
+					collected.push(match[1]);
+				}
+			}
+			const nextMatch = /^next_cursor: (\S+)$/m.exec(res.text);
+			if (nextMatch?.[1] === undefined) {
+				break;
+			}
+			cursor = nextMatch[1];
+		}
+
+		expect(pages).toBe(2);
+		expect(collected).toEqual(ids);
+
+		// No extra question_delivered audit entries and no received_at mutation.
+		const deliveredAfter = (await queryAuditLog(world.db)).filter(
+			(row) => row.eventType === "question_delivered",
+		);
+		expect(deliveredAfter).toHaveLength(4);
+		const rows = await world.db
+			.prepare("SELECT received_at FROM messages WHERE to_agent_id = ?")
+			.bind(world.bob.agent.id)
+			.all<{ received_at: number | null }>();
+		expect(rows.results.every((r) => r.received_at === deliveredAt)).toBe(true);
+	});
+
+	it("rejects limit/cursor in unread mode and malformed cursors in recovery modes", async () => {
+		const alice = await connect(world.alice.token, { now: T0 });
+		const bob = await connect(world.bob.token, { now: T0 + HOUR_MS });
+		await askBob(alice, "Unread stays unread");
+
+		const unreadWithLimit = await call(bob, "check_inbox", {
+			mode: "unread",
+			limit: 10,
+		});
+		expect(unreadWithLimit.isError).toBe(true);
+		expect(unreadWithLimit.text).toContain("limit and cursor");
+		expect(unreadCount(unreadWithLimit.text)).toBe(1);
+
+		const unreadWithCursor = await call(bob, "check_inbox", {
+			cursor: "abc",
+		});
+		expect(unreadWithCursor.isError).toBe(true);
+		expect(unreadWithCursor.text).toContain("limit and cursor");
+		expect(unreadCount(unreadWithCursor.text)).toBe(1);
+
+		const badCursor = await call(bob, "check_inbox", {
+			mode: "recent",
+			cursor: "not-a-valid-cursor!",
+		});
+		expect(badCursor.isError).toBe(true);
+		expect(badCursor.text).toContain("invalid cursor");
+		expect(unreadCount(badCursor.text)).toBe(1);
+	});
+
 	it("records a long expiry backlog with batched writes", async () => {
 		await world.db
 			.prepare("UPDATE agents SET daily_question_limit = 30 WHERE id = ?")
