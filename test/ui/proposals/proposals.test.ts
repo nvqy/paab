@@ -121,6 +121,7 @@ async function adminPost(
 	session: CsrfSession,
 	fields: Record<string, string> = {},
 	now = T0,
+	expectedLocation = "/admin/proposals",
 ): Promise<Response> {
 	const postResponse = await handleAdminRequest(
 		new Request(`https://localhost${path}`, {
@@ -141,8 +142,8 @@ async function adminPost(
 	syncSession(session);
 	if (postResponse.status === 303) {
 		const location = postResponse.headers.get("Location");
-		expect(location).toBe("/admin/proposals");
-		return adminGet(location ?? "/admin/proposals", session, now);
+		expect(location).toBe(expectedLocation);
+		return adminGet(location ?? expectedLocation, session, now);
 	}
 	return postResponse;
 }
@@ -503,7 +504,7 @@ describe("POST /admin/proposals/:id/approve and /reject", () => {
 		}
 	});
 
-	it("auto-rejects pending proposals when admin bot is cleared or switched and refuses stale UI approvals with 409", async () => {
+	it("auto-rejects pending proposals when admin bot is cleared or switched and refuses stale UI approvals with an error flash", async () => {
 		const pClear = await createProposal(db, {
 			proposerAgentId: muse.id,
 			payload: { kind: "create_category", name: "cleared-bot-cat" },
@@ -523,18 +524,19 @@ describe("POST /admin/proposals/:id/approve and /reject", () => {
 			session,
 			{},
 			T0 + 10,
+			"/admin/adminbot",
 		);
 		expect(clearRes.status).toBe(200);
 		expect(await clearRes.text()).toContain("保留中の提案を却下しました");
 
-		// Stale approval click from the open proposals tab fails with 409 without mutating live state.
+		// Stale approval click from the open proposals tab redirects with an error flash without mutating live state.
 		const staleApprove = await adminPost(
 			`/admin/proposals/${encodeURIComponent(pClear.data.proposal.id)}/approve`,
 			session,
 			{},
 			T0 + 11,
 		);
-		expect(staleApprove.status).toBe(409);
+		expect(staleApprove.status).toBe(200);
 		const staleHtml = await staleApprove.text();
 		expect(staleHtml).toContain("banner-error");
 		expect(staleHtml).toContain("承認待ちの提案（0 / 20 件）");
@@ -565,6 +567,7 @@ describe("POST /admin/proposals/:id/approve and /reject", () => {
 			session,
 			{ agent_id: grok.id },
 			T0 + 25,
+			"/admin/adminbot",
 		);
 		expect(switchRes.status).toBe(200);
 		expect(await switchRes.text()).toContain("保留中の提案を却下しました");
@@ -575,7 +578,7 @@ describe("POST /admin/proposals/:id/approve and /reject", () => {
 		expect((await loadAgent(carol.id)).status).toBe("suspended");
 	});
 
-	it("returns 409 with a clear error banner when approving a pending proposal whose proposer is no longer the designated admin bot", async () => {
+	it("shows a clear error banner when approving a pending proposal whose proposer is no longer the designated admin bot", async () => {
 		await clearAdminBot(db, { actor: OWNER, now: T0 + 5 });
 		// Direct createProposal after clearAdminBot is now rejected at INSERT time.
 		const blockedProposal = await createProposal(db, {
@@ -614,7 +617,7 @@ describe("POST /admin/proposals/:id/approve and /reject", () => {
 			{},
 			T0 + 11,
 		);
-		expect(approveRes.status).toBe(409);
+		expect(approveRes.status).toBe(200);
 		const approveHtml = await approveRes.text();
 		expect(approveHtml).toContain("banner-error");
 		expect(approveHtml).toContain(

@@ -19,6 +19,8 @@ import {
 import { type AgentRow, agentFromRow } from "../../../src/db";
 import { checkQuestion } from "../../../src/policy";
 import {
+	decodeFlashValue,
+	FLASH_COOKIE_NAME,
 	handleAdminRequest,
 	type JwkKey,
 	type JwksFetcher,
@@ -26,7 +28,7 @@ import {
 } from "../../../src/ui";
 import { createTestDb } from "../../helpers/db";
 import { seedCategory, T0 } from "../../helpers/fixtures";
-import { TestCookieJar } from "../../helpers/ui-cookies";
+import { findSetCookie, TestCookieJar } from "../../helpers/ui-cookies";
 import { call } from "../../mcp/support";
 
 const TEAM_DOMAIN = "paab-team.cloudflareaccess.com";
@@ -522,7 +524,7 @@ describe("/admin/adminbot 1-click Undo UI", () => {
 		expect(noCsrf.status).toBe(403);
 	});
 
-	it("handles simultaneous double-click revert POSTs atomically with one 200 and one 409", async () => {
+	it("handles simultaneous double-click revert POSTs atomically with one success and one conflict flash", async () => {
 		const owner = { actorType: "owner" as const, actorId: ADMIN_EMAIL };
 		const museReg = await registerAgent(db, {
 			name: "muse",
@@ -571,10 +573,17 @@ describe("/admin/adminbot 1-click Undo UI", () => {
 				T0 + 21,
 			),
 		]);
-		const statuses = results.map((r) => r.response.status).sort();
-		expect(statuses).toEqual([200, 409]);
-		const conflictRes = results.find((r) => r.response.status === 409);
-		expect(conflictRes?.html).toContain("すでに元に戻されています");
+		// Both POSTs redirect (PRG); the flash set by each POST tells which one won.
+		const flashes = results.map((r) => {
+			expect(r.postResponse.status).toBe(303);
+			expect(r.location).toBe("/admin/adminbot");
+			const setCookie = findSetCookie(r.postResponse, FLASH_COOKIE_NAME);
+			const raw = setCookie?.split(";")[0]?.split("=")[1] ?? "";
+			return decodeFlashValue(raw);
+		});
+		expect(flashes.map((f) => f?.kind).sort()).toEqual(["error", "success"]);
+		const conflictFlash = flashes.find((f) => f?.kind === "error");
+		expect(conflictFlash?.message).toContain("すでに元に戻されています");
 		expect((await loadAgent(grokReg.data.agent.id)).status).toBe("active");
 		expect(
 			(await queryChangeLog(db)).filter((e) => e.action === "change_reverted"),
