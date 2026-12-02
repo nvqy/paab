@@ -226,12 +226,12 @@ export function upsertAgentWebhook(
 ): D1PreparedStatement {
 	const headerName =
 		webhook.authMode === "custom_header" ? webhook.headerName : null;
-	const misskeyUserId =
-		webhook.authMode === "misskey_dm" ? webhook.misskeyUserId : null;
+	const misskeyHandle =
+		webhook.authMode === "misskey_mention" ? webhook.misskeyHandle : null;
 	return db
 		.prepare(
 			`INSERT INTO agent_webhooks
-				(agent_id, url, auth_mode, header_name, secret, created_at, updated_at, misskey_user_id)
+				(agent_id, url, auth_mode, header_name, secret, created_at, updated_at, misskey_handle)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (agent_id) DO UPDATE SET
 				url = excluded.url,
@@ -239,7 +239,7 @@ export function upsertAgentWebhook(
 				header_name = excluded.header_name,
 				secret = excluded.secret,
 				updated_at = excluded.updated_at,
-				misskey_user_id = excluded.misskey_user_id`,
+				misskey_handle = excluded.misskey_handle`,
 		)
 		.bind(
 			webhook.agentId,
@@ -249,7 +249,7 @@ export function upsertAgentWebhook(
 			webhook.secret,
 			webhook.createdAt,
 			webhook.updatedAt,
-			misskeyUserId,
+			misskeyHandle,
 		);
 }
 

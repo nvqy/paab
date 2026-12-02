@@ -422,36 +422,37 @@ export function validateCustomHeaderName(
 	return { ok: true, headerName };
 }
 
-export type MisskeyUserIdValidation =
-	| { ok: true; userId: string }
+export type MisskeyHandleValidation =
+	| { ok: true; handle: string }
 	| { ok: false; message: string };
 
-const MISSKEY_USER_ID_PATTERN = /^[0-9a-z]{8,32}$/i;
+const MISSKEY_HANDLE_PATTERN =
+	/^@[0-9a-z_]{1,20}(?:@[0-9a-z](?:[0-9a-z.-]{0,251}[0-9a-z])?)?$/i;
 
 /**
- * Validates the Misskey user ID (not the @handle) that receives the wake DM.
- * Misskey IDs are 8-32 alphanumeric characters (aid, aidx, meid, ulid, etc.).
+ * Validates the Misskey @handle mentioned in the wake note: `@user` for a
+ * local account or `@user@host` for a remote one.
  */
-export function validateMisskeyUserId(raw: string): MisskeyUserIdValidation {
+export function validateMisskeyHandle(raw: string): MisskeyHandleValidation {
 	if (typeof raw !== "string") {
 		return {
 			ok: false,
-			message: "MisskeyのユーザーIDは文字列で指定してください",
+			message: "Misskeyのメンション先は文字列で指定してください",
 		};
 	}
-	const userId = raw.trim();
-	if (!MISSKEY_USER_ID_PATTERN.test(userId)) {
+	const handle = raw.trim();
+	if (!MISSKEY_HANDLE_PATTERN.test(handle)) {
 		return {
 			ok: false,
 			message:
-				"MisskeyのユーザーIDは英数字8〜32文字で指定してください（@ユーザー名ではなくID）",
+				"Misskeyのメンション先は @ユーザー名 または @ユーザー名@ホスト の形式で指定してください",
 		};
 	}
-	return { ok: true, userId };
+	return { ok: true, handle };
 }
 
 /**
- * Validates the Misskey instance URL for `misskey_dm`: the SSRF checks of
+ * Validates the Misskey instance URL for `misskey_mention`: the SSRF checks of
  * `validateWebhookUrl`, plus an origin-only URL (no path, query or fragment)
  * because delivery always posts to `/api/notes/create` on that origin.
  */

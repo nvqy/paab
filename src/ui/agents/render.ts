@@ -53,8 +53,9 @@ const WEBHOOK_AUTH_MODE_OPTIONS: ReadonlyArray<{
 		label: "paab 独自 HMAC (paab_hmac / 鍵を自動生成)",
 	},
 	{
-		value: "misskey_dm",
-		label: "Misskey のDM (misskey_dm / ボットのトークン)",
+		value: "misskey_mention",
+		label:
+			"Misskey のメンション (タイムライン) (misskey_mention / ボットのトークン)",
 	},
 ];
 
@@ -78,7 +79,7 @@ function renderWebhookSection(
 	const urlInputId = `webhook-url-${agent.id}`;
 	const modeInputId = `webhook-auth-mode-${agent.id}`;
 	const headerInputId = `webhook-header-name-${agent.id}`;
-	const misskeyUserInputId = `webhook-misskey-user-id-${agent.id}`;
+	const misskeyHandleInputId = `webhook-misskey-handle-${agent.id}`;
 	const secretInputId = `webhook-secret-${agent.id}`;
 	const selectedMode: WebhookAuthMode =
 		webhook?.authMode ?? "standard_webhooks";
@@ -106,9 +107,9 @@ function renderWebhookSection(
 										? html` / ヘッダー名: <code>${webhook.headerName}</code>`
 										: false
 								}${
-									webhook.authMode === "misskey_dm" &&
-									webhook.misskeyUserId !== null
-										? html` / 宛先ユーザーID: <code>${webhook.misskeyUserId}</code>`
+									webhook.authMode === "misskey_mention" &&
+									webhook.misskeyHandle !== null
+										? html` / メンション先: <code>${webhook.misskeyHandle}</code>`
 										: false
 								}
 							</div>
@@ -178,14 +179,14 @@ function renderWebhookSection(
 					</div>
 				</div>
 				<div class="field">
-					<label for="${misskeyUserInputId}">Misskey 宛先ユーザーID（<code>misskey_dm</code> のみ。URL欄はインスタンスのURL）</label>
+					<label for="${misskeyHandleInputId}">Misskey メンション先 @ハンドル（<code>misskey_mention</code> のみ。URL欄はインスタンスのURL）</label>
 					<input
-						id="${misskeyUserInputId}"
+						id="${misskeyHandleInputId}"
 						type="text"
-						name="misskey_user_id"
-						maxlength="32"
-						placeholder="9abcdefghi"
-						value="${webhook?.misskeyUserId ?? ""}"
+						name="misskey_handle"
+						maxlength="300"
+						placeholder="@alice または @alice@example.com"
+						value="${webhook?.misskeyHandle ?? ""}"
 					>
 				</div>
 				<div class="field">

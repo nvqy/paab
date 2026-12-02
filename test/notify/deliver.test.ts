@@ -213,13 +213,13 @@ describe("webhook delivery across all 4 auth modes", () => {
 	);
 });
 
-describe("misskey_dm wake delivery", () => {
-	it("posts a bodyless DM to the instance notes/create endpoint with the token as Bearer", async () => {
+describe("misskey_mention wake delivery", () => {
+	it("posts a bodyless mention note to the instance notes/create endpoint with the token as Bearer", async () => {
 		const configured = await configureAgentWebhook(world.db, {
 			agentId: world.bob.agent.id,
 			url: "https://misskey.example",
-			authMode: "misskey_dm",
-			misskeyUserId: "9abcdefghi",
+			authMode: "misskey_mention",
+			misskeyHandle: "@alice",
 			secret: "misskey-token-xyz",
 			actor: OWNER,
 			now: T0,
@@ -246,10 +246,8 @@ describe("misskey_dm wake delivery", () => {
 		expect(capturedUrl).toBe("https://misskey.example/api/notes/create");
 		expect(capturedInit?.redirect).toBe("manual");
 		expect(JSON.parse(capturedInit?.body as string)).toEqual({
-			text: MISSKEY_WAKE_TEXT,
-			visibility: "specified",
-			visibleUserIds: ["9abcdefghi"],
-			localOnly: true,
+			text: `@alice ${MISSKEY_WAKE_TEXT}`,
+			visibility: "home",
 		});
 		const headers = new Headers(capturedInit?.headers);
 		expect(headers.get("authorization")).toBe("Bearer misskey-token-xyz");
@@ -260,8 +258,8 @@ describe("misskey_dm wake delivery", () => {
 		await configureAgentWebhook(world.db, {
 			agentId: world.bob.agent.id,
 			url: "https://misskey.example",
-			authMode: "misskey_dm",
-			misskeyUserId: "9abcdefghi",
+			authMode: "misskey_mention",
+			misskeyHandle: "@alice",
 			secret: "misskey-token-xyz",
 			actor: OWNER,
 			now: T0,
@@ -283,12 +281,12 @@ describe("misskey_dm wake delivery", () => {
 		expect(delivery?.lastError).not.toContain("misskey-token-xyz");
 	});
 
-	it("rejects an invalid Misskey user ID at configuration time", async () => {
+	it("rejects an invalid Misskey handle at configuration time", async () => {
 		const result = await configureAgentWebhook(world.db, {
 			agentId: world.bob.agent.id,
 			url: "https://misskey.example",
-			authMode: "misskey_dm",
-			misskeyUserId: "@alice",
+			authMode: "misskey_mention",
+			misskeyHandle: "alice",
 			secret: "t",
 			actor: OWNER,
 			now: T0,

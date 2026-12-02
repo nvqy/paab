@@ -488,7 +488,7 @@ describe("/admin/agents webhook UI and admin operations", () => {
 		expect(rulesPage.html).not.toContain(rotatedSecret);
 	});
 
-	it("configures misskey_dm from the form, shows the target user ID, and never re-displays the token", async () => {
+	it("configures misskey_mention from the form, shows the mention handle, and never re-displays the token", async () => {
 		const agent = await seedAgent(db, { name: "misskey-bot" });
 		const session = await openSession(T0);
 		const token = "misskey-token-ui-001";
@@ -498,15 +498,15 @@ describe("/admin/agents webhook UI and admin operations", () => {
 			`/admin/agents/${agent.id}/webhook`,
 			{
 				url: "https://misskey.example",
-				auth_mode: "misskey_dm",
-				misskey_user_id: "9abcdefghi",
+				auth_mode: "misskey_mention",
+				misskey_handle: "@alice",
 				secret: token,
 			},
 			T0 + 1,
 		);
 		expect(res.status).toBe(200);
-		expect(res.html).toContain("misskey_dm");
-		expect(res.html).toContain("9abcdefghi");
+		expect(res.html).toContain("misskey_mention");
+		expect(res.html).toContain("@alice");
 		expect(res.html).not.toContain(token);
 
 		const bad = await adminPost(
@@ -514,8 +514,8 @@ describe("/admin/agents webhook UI and admin operations", () => {
 			`/admin/agents/${agent.id}/webhook`,
 			{
 				url: "https://misskey.example",
-				auth_mode: "misskey_dm",
-				misskey_user_id: "@alice",
+				auth_mode: "misskey_mention",
+				misskey_handle: "alice",
 				secret: token,
 			},
 			T0 + 2,

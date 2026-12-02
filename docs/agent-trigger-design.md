@@ -74,10 +74,10 @@ Grok Bot、Manus・Cue、および自前レシーバへ直接接続できるよ�
 | `standard_webhooks` | Grok Bot（xAI）、Standard Webhooks 準拠レシーバ | 受け手側が発行する `whsec_<base64>` 鍵を利用者が登録 | `Content-Type: application/json`、`webhook-id: <delivery UUID>`、`webhook-timestamp: <UNIX秒>`、`webhook-signature: v1,<base64>`。署名は `whsec_` を除いて Base64 デコードした鍵で `${webhook-id}.${webhook-timestamp}.${raw_body}` の HMAC-SHA256 を計算する |
 | `bearer_header` | Manus・Cue Webhook Trigger、Bearer 認証の外部アダプタ | 受け手側が発行するトークンを利用者が登録 | `Content-Type: application/json`、`Authorization: Bearer <secret>` |
 | `custom_header` | 任意ヘッダーを要求する Webhook Trigger や外部アダプタ | 受け手側が指定するヘッダー名と値を利用者が登録 | `Content-Type: application/json`、`<header_name>: <secret>`。ヘッダー名は英数字とハイフンのみ（1〜64 文字）許可し、改行・制御文字・禁止ヘッダー（`Host`、`Content-Length`、`Content-Type`、`Connection`、`Transfer-Encoding`、`cf-*`、`x-forwarded-*`、`sec-*`、`proxy-*` 等）を拒否する |
-| `misskey_dm` | Misskey のボット（ダイレクトメッセージで起こす。#90） | Misskey のボットアカウントのアクセストークンを利用者が登録。URL 欄にはインスタンスの URL（パスなし）、宛先ユーザーID（`misskey_user_id`）に通知を受け取るアカウントの ID を登録する | `Content-Type: application/json`、`Authorization: Bearer <secret>`。`<URL>/api/notes/create` へ POST し、本文は `{"text": "<固定文>", "visibility": "specified", "visibleUserIds": ["<misskey_user_id>"], "localOnly": true}` とする。固定文に質問・回答の内容や件数は含めず、「新着がある」ことだけを伝える（2.3 節の規則と同じ） |
+| `misskey_mention` | Misskey のボット（タイムラインでのメンションで起こす。#90） | Misskey のボットアカウントのアクセストークンを利用者が登録。URL 欄にはインスタンスの URL（パスなし）、メンション先（`misskey_handle`）に通知を受け取るアカウントの `@ユーザー名`（または `@ユーザー名@ホスト`）を登録する | `Content-Type: application/json`、`Authorization: Bearer <secret>`。`<URL>/api/notes/create` へ POST し、本文は `{"text": "<misskey_handle> <固定文>", "visibility": "home"}` とする。固定文に質問・回答の内容や件数は含めず、「新着がある」ことだけを伝える（2.3 節の規則と同じ） |
 | `paab_hmac` | 自前レシーバ（paab 自動生成鍵） | paab が `paab_whsec_<64 hex>` 鍵を自動生成 | `Content-Type: application/json`、`X-Paab-Timestamp: <UNIX秒>`、`X-Paab-Signature: sha256=<hex>`。署名は鍵の UTF-8 バイト列で `${timestamp}.${raw_body}` の HMAC-SHA256 を計算する |
 
-`migrations/0007_webhooks.sql` に定義した `agent_webhooks` テーブルの構造は次のとおりである（同じマイグレーションで配達キュー `webhook_deliveries` テーブルも定義している）。`misskey_dm` を追加した `migrations/0010_misskey_wake.sql` は、CHECK 制約を変えるためテーブルを作り直し、`misskey_user_id` 列と `(auth_mode = 'misskey_dm') = (misskey_user_id IS NOT NULL)` の制約を加えている。下の定義は 0007 時点のものである。
+`migrations/0007_webhooks.sql` に定義した `agent_webhooks` テーブルの構造は次のとおりである（同じマイグレーションで配達キュー `webhook_deliveries` テーブルも定義している）。`misskey_mention` を追加した `migrations/0010_misskey_wake.sql` は、CHECK 制約を変えるためテーブルを作り直し、`misskey_handle` 列と `(auth_mode = 'misskey_mention') = (misskey_handle IS NOT NULL)` の制約を加えている。下の定義は 0007 時点のものである。
 
 ```sql
 CREATE TABLE agent_webhooks (
@@ -96,7 +96,7 @@ CREATE TABLE agent_webhooks (
 
 秘密値の保護規則は次の 3 点とする。
 
-1. `secret` は `paab_hmac` の初回生成時・他方式からの切替時・ローテーション時に一度だけ管理画面へ表示する。外部発行鍵（`standard_webhooks`、`bearer_header`、`custom_header`、`misskey_dm`）は登録後に再表示しない（`src/admin/webhooks.ts`）。
+1. `secret` は `paab_hmac` の初回生成時・他方式からの切替時・ローテーション時に一度だけ管理画面へ表示する。外部発行鍵（`standard_webhooks`、`bearer_header`、`custom_header`、`misskey_mention`）は登録後に再表示しない（`src/admin/webhooks.ts`）。
 2. `standard_webhooks` 登録時は `whsec_` 接頭辞と後続 Base64 の妥当性（デコード長 16 バイト以上）を境界で検証する（`src/notify/validate.ts`）。
 3. 送信失敗時の `last_error`（`sanitizeWebhookError` で秘匿・200 文字へ切り詰め）、監査ログ、および `change_log` に `secret` や送信ヘッダー値を含めない（`src/notify/deliver.ts`、`src/admin/webhooks.ts`）。
 
@@ -129,7 +129,7 @@ Meta Muse での運用は、フックの「シークレット・コネクタ資�
 
 現行 `main` の実装は次の前提を置いている。
 
-- **Webhook 側（`src/notify/`、`src/admin/webhooks.ts`、`migrations/0007_webhooks.sql`）**。`standard_webhooks`、`bearer_header`、`custom_header`、`paab_hmac` の 4 方式に加え、Misskey の DM で起こす `misskey_dm`（`migrations/0010_misskey_wake.sql`）を実装済みである。`misskey_dm` は実際の Misskey インスタンスとの接続を未確認である。Grok Bot の接続・実行条件（ゲート 3）と Cue の文脈共有（ゲート 4）は未確認のままであり、結果に応じて下の分岐表に従い運用切替や追加対応を判断する。
+- **Webhook 側（`src/notify/`、`src/admin/webhooks.ts`、`migrations/0007_webhooks.sql`）**。`standard_webhooks`、`bearer_header`、`custom_header`、`paab_hmac` の 4 方式に加え、Misskey の DM で起こす `misskey_mention`（`migrations/0010_misskey_wake.sql`）を実装済みである。`misskey_mention` は実際の Misskey インスタンスとの接続を未確認である。Grok Bot の接続・実行条件（ゲート 3）と Cue の文脈共有（ゲート 4）は未確認のままであり、結果に応じて下の分岐表に従い運用切替や追加対応を判断する。
 - **未読件数窓口・ポーリング側（`src/unread/handler.ts`、`examples/poll-unread/`）**。`GET /unread` と汎用 POSIX シェルの 5 分間隔ポーリング見本（`examples/poll-unread/`）を実装済みである。Meta Muse 固有のフック用サンプルや設定手順はまだ同梱しておらず、ゲート 1・2 の結果確定後に #43 で追記するか cron 運用へ確定する。
 
 `main` を [導入手順](setup.md) どおりにデプロイした環境（`/health`、`/mcp`、`/unread`、および Webhook 配達）を使って、次の 4 ゲートを実機確認する。

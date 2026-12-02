@@ -150,7 +150,7 @@ export interface AgentWebhookRow {
 	secret: string;
 	created_at: number;
 	updated_at: number;
-	misskey_user_id?: string | null;
+	misskey_handle?: string | null;
 }
 
 export interface WebhookDeliveryRow {
@@ -425,26 +425,26 @@ export function agentWebhookFromRow(row: AgentWebhookRow): AgentWebhook {
 			`agent_webhooks.header_name must be null for auth_mode ${authMode}`,
 		);
 	}
-	if (authMode === "misskey_dm") {
-		const misskeyUserId = row.misskey_user_id ?? null;
-		if (misskeyUserId === null || misskeyUserId.trim().length === 0) {
+	if (authMode === "misskey_mention") {
+		const misskeyHandle = row.misskey_handle ?? null;
+		if (misskeyHandle === null || misskeyHandle.trim().length === 0) {
 			throw new Error(
-				"agent_webhooks.misskey_user_id is required for misskey_dm",
+				"agent_webhooks.misskey_handle is required for misskey_mention",
 			);
 		}
 		return {
 			agentId: row.agent_id,
 			url: row.url,
 			authMode,
-			misskeyUserId,
+			misskeyHandle,
 			secret: row.secret,
 			createdAt: row.created_at,
 			updatedAt: row.updated_at,
 		};
 	}
-	if ((row.misskey_user_id ?? null) !== null) {
+	if ((row.misskey_handle ?? null) !== null) {
 		throw new Error(
-			`agent_webhooks.misskey_user_id must be null for auth_mode ${authMode}`,
+			`agent_webhooks.misskey_handle must be null for auth_mode ${authMode}`,
 		);
 	}
 	return {

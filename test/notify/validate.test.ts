@@ -4,8 +4,8 @@ import {
 	generatePaabWebhookSecret,
 	validateCustomHeaderName,
 	validateExternalSecret,
+	validateMisskeyHandle,
 	validateMisskeyInstanceUrl,
-	validateMisskeyUserId,
 	validateStandardWebhooksSecret,
 	validateWebhookUrl,
 } from "../../src/notify";
@@ -324,17 +324,30 @@ describe("validateMisskeyInstanceUrl", () => {
 	});
 });
 
-describe("validateMisskeyUserId", () => {
-	it("accepts 8-32 character alphanumeric IDs and trims whitespace", () => {
-		expect(validateMisskeyUserId(" 9abcdefghi ")).toEqual({
+describe("validateMisskeyHandle", () => {
+	it("accepts local and remote @handles and trims whitespace", () => {
+		expect(validateMisskeyHandle(" @alice ")).toEqual({
 			ok: true,
-			userId: "9abcdefghi",
+			handle: "@alice",
+		});
+		expect(validateMisskeyHandle("@alice_1@social.example.com")).toEqual({
+			ok: true,
+			handle: "@alice_1@social.example.com",
 		});
 	});
 
-	it("rejects handles, short IDs, and symbols", () => {
-		for (const raw of ["", "@alice", "abc", "a".repeat(33), "9abc defghi"]) {
-			expect(validateMisskeyUserId(raw).ok, raw).toBe(false);
+	it("rejects missing @, user IDs, spaces, and symbols", () => {
+		for (const raw of [
+			"",
+			"alice",
+			"@",
+			"@a b",
+			"@alice@",
+			"@alice@-bad",
+			"@" + "a".repeat(21),
+			"9abcdefghi",
+		]) {
+			expect(validateMisskeyHandle(raw).ok, raw).toBe(false);
 		}
 	});
 });

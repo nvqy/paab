@@ -122,7 +122,7 @@ interface JoinedDueWebhookRow extends WebhookDeliveryRow {
 	secret: string | null;
 	webhook_created_at: number | null;
 	webhook_updated_at: number | null;
-	misskey_user_id: string | null;
+	misskey_handle: string | null;
 }
 
 function extractWebhookFromJoinedRow(
@@ -146,7 +146,7 @@ function extractWebhookFromJoinedRow(
 		secret: row.secret,
 		created_at: row.webhook_created_at,
 		updated_at: row.webhook_updated_at,
-		misskey_user_id: row.misskey_user_id,
+		misskey_handle: row.misskey_handle,
 	});
 }
 
@@ -445,7 +445,7 @@ async function deliverLoadedWebhook(
 	}
 
 	const urlCheck =
-		webhook.authMode === "misskey_dm"
+		webhook.authMode === "misskey_mention"
 			? validateMisskeyInstanceUrl(webhook.url, { allowInsecureLocalhost })
 			: validateWebhookUrl(webhook.url, { allowInsecureLocalhost });
 	if (!urlCheck.ok) {
@@ -473,13 +473,13 @@ async function deliverLoadedWebhook(
 		}
 	}
 
-	const isMisskey = webhook.authMode === "misskey_dm";
+	const isMisskey = webhook.authMode === "misskey_mention";
 	const requestUrl = isMisskey
 		? new URL(MISSKEY_NOTES_CREATE_PATH, urlCheck.url).toString()
 		: urlCheck.url;
 	const requestBody =
-		webhook.authMode === "misskey_dm"
-			? buildMisskeyWakeBody(webhook.misskeyUserId)
+		webhook.authMode === "misskey_mention"
+			? buildMisskeyWakeBody(webhook.misskeyHandle)
 			: WAKE_PAYLOAD;
 
 	let headers: Headers;
@@ -566,7 +566,7 @@ export async function attemptWebhookDelivery(
 				w.secret,
 				w.created_at AS webhook_created_at,
 				w.updated_at AS webhook_updated_at,
-				w.misskey_user_id
+				w.misskey_handle
 			FROM webhook_deliveries d
 			LEFT JOIN agents a ON a.id = d.agent_id
 			LEFT JOIN agent_webhooks w ON w.agent_id = d.agent_id
@@ -623,7 +623,7 @@ export async function processDueWebhooks(
 				w.secret,
 				w.created_at AS webhook_created_at,
 				w.updated_at AS webhook_updated_at,
-				w.misskey_user_id
+				w.misskey_handle
 			FROM webhook_deliveries d
 			JOIN agents a ON a.id = d.agent_id
 			JOIN agent_webhooks w ON w.agent_id = d.agent_id

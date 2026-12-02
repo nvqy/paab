@@ -7,21 +7,20 @@ export const WAKE_PAYLOAD = '{"event":"inbox_wake"}';
 /** Misskey endpoint that creates a note; posted to on the configured instance. */
 export const MISSKEY_NOTES_CREATE_PATH = "/api/notes/create";
 
-/** Fixed wake text for Misskey DMs; never includes message content or metadata. */
+/** Fixed wake text for Misskey mention notes; never includes message content or metadata. */
 export const MISSKEY_WAKE_TEXT =
 	"[paab] 新着メッセージがあります。check_inbox で確認してください。";
 
 /**
- * Builds the Misskey `notes/create` body for a wake: a direct message
- * (`visibility: "specified"`) visible only to `misskeyUserId`, not federated.
+ * Builds the Misskey `notes/create` body for a wake: a timeline note
+ * (`visibility: "home"`) that mentions `misskeyHandle` (e.g. `@alice` or
+ * `@alice@example.com`) at the start of the text, so Misskey notifies that user.
  * The access token travels in the Authorization header, not in this body.
  */
-export function buildMisskeyWakeBody(misskeyUserId: string): string {
+export function buildMisskeyWakeBody(misskeyHandle: string): string {
 	return JSON.stringify({
-		text: MISSKEY_WAKE_TEXT,
-		visibility: "specified",
-		visibleUserIds: [misskeyUserId],
-		localOnly: true,
+		text: `${misskeyHandle} ${MISSKEY_WAKE_TEXT}`,
+		visibility: "home",
 	});
 }
 
@@ -94,7 +93,7 @@ export async function buildWebhookHeaders(
 			return headers;
 		}
 		case "bearer_header":
-		case "misskey_dm": {
+		case "misskey_mention": {
 			headers.set("Authorization", `Bearer ${webhook.secret}`);
 			return headers;
 		}

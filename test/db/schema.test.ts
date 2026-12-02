@@ -2218,8 +2218,8 @@ describe("message available_at column (migration 0009)", () => {
 	});
 });
 
-describe("misskey_dm wake destination (migration 0010)", () => {
-	it("keeps existing webhooks when rebuilding agent_webhooks and enforces the misskey_user_id rule", async () => {
+describe("misskey_mention wake destination (migration 0010)", () => {
+	it("keeps existing webhooks when rebuilding agent_webhooks and enforces the misskey_handle rule", async () => {
 		const a = await seedAgent(db, { name: "muse" });
 		const b = await seedAgent(db, { name: "misskey" });
 		await upsertAgentWebhook(db, {
@@ -2233,8 +2233,8 @@ describe("misskey_dm wake destination (migration 0010)", () => {
 		const misskey: AgentWebhook = {
 			agentId: b.id,
 			url: "https://misskey.example",
-			authMode: "misskey_dm",
-			misskeyUserId: "9abcdefghi",
+			authMode: "misskey_mention",
+			misskeyHandle: "@alice",
 			secret: "token",
 			createdAt: T0,
 			updatedAt: T0,
@@ -2249,8 +2249,8 @@ describe("misskey_dm wake destination (migration 0010)", () => {
 		await expect(
 			db
 				.prepare(
-					`INSERT INTO agent_webhooks (agent_id, url, auth_mode, header_name, secret, created_at, updated_at, misskey_user_id)
-					VALUES (?, 'https://misskey.example', 'misskey_dm', NULL, 's', ?, ?, NULL)`,
+					`INSERT INTO agent_webhooks (agent_id, url, auth_mode, header_name, secret, created_at, updated_at, misskey_handle)
+					VALUES (?, 'https://misskey.example', 'misskey_mention', NULL, 's', ?, ?, NULL)`,
 				)
 				.bind(a.id, T0, T0)
 				.run(),
@@ -2258,8 +2258,8 @@ describe("misskey_dm wake destination (migration 0010)", () => {
 		await expect(
 			db
 				.prepare(
-					`INSERT INTO agent_webhooks (agent_id, url, auth_mode, header_name, secret, created_at, updated_at, misskey_user_id)
-					VALUES (?, 'https://hooks.example.com/x', 'bearer_header', NULL, 's', ?, ?, '9abcdefghi')`,
+					`INSERT INTO agent_webhooks (agent_id, url, auth_mode, header_name, secret, created_at, updated_at, misskey_handle)
+					VALUES (?, 'https://hooks.example.com/x', 'bearer_header', NULL, 's', ?, ?, '@alice')`,
 				)
 				.bind(a.id, T0, T0)
 				.run(),

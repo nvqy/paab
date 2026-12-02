@@ -1,10 +1,10 @@
--- Misskey direct-message wake destination (#90).
+-- Misskey mention wake destination (#90).
 --
--- Adds the `misskey_dm` auth mode to agent_webhooks. For this mode `url` is the
+-- Adds the `misskey_mention` auth mode to agent_webhooks. For this mode `url` is the
 -- Misskey instance URL, `secret` is the bot access token, and the new
--- `misskey_user_id` column holds the Misskey user ID that receives the DM.
+-- `misskey_handle` column holds the @handle mentioned in the wake note.
 -- SQLite cannot alter a CHECK constraint, so the table is rebuilt. Existing rows
--- keep their values and get a NULL `misskey_user_id`.
+-- keep their values and get a NULL `misskey_handle`.
 
 CREATE TABLE agent_webhooks_new (
 	agent_id TEXT PRIMARY KEY NOT NULL REFERENCES agents (id) ON DELETE CASCADE,
@@ -15,20 +15,20 @@ CREATE TABLE agent_webhooks_new (
 			'bearer_header',
 			'custom_header',
 			'paab_hmac',
-			'misskey_dm'
+			'misskey_mention'
 		)
 	),
 	header_name TEXT,
 	secret TEXT NOT NULL,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL,
-	misskey_user_id TEXT,
+	misskey_handle TEXT,
 	CHECK ((auth_mode = 'custom_header') = (header_name IS NOT NULL)),
-	CHECK ((auth_mode = 'misskey_dm') = (misskey_user_id IS NOT NULL))
+	CHECK ((auth_mode = 'misskey_mention') = (misskey_handle IS NOT NULL))
 ) STRICT;
 
 INSERT INTO agent_webhooks_new
-	(agent_id, url, auth_mode, header_name, secret, created_at, updated_at, misskey_user_id)
+	(agent_id, url, auth_mode, header_name, secret, created_at, updated_at, misskey_handle)
 SELECT agent_id, url, auth_mode, header_name, secret, created_at, updated_at, NULL
 FROM agent_webhooks;
 

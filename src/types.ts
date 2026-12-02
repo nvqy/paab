@@ -317,7 +317,7 @@ export const WEBHOOK_AUTH_MODES = [
 	"bearer_header",
 	"custom_header",
 	"paab_hmac",
-	"misskey_dm",
+	"misskey_mention",
 ] as const;
 export type WebhookAuthMode = (typeof WEBHOOK_AUTH_MODES)[number];
 
@@ -333,7 +333,7 @@ export type WebhookAuthConfig =
 	| { authMode: "bearer_header"; secret: string }
 	| { authMode: "custom_header"; headerName: string; secret: string }
 	| { authMode: "paab_hmac"; secret: string }
-	| { authMode: "misskey_dm"; misskeyUserId: string; secret: string };
+	| { authMode: "misskey_mention"; misskeyHandle: string; secret: string };
 
 export type AgentWebhook = WebhookAuthConfig & {
 	agentId: string;
