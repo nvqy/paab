@@ -209,6 +209,9 @@ export class MisskeyStream {
 		if (bound === null || this.ws !== null) {
 			return;
 		}
+		// The binding can change while the upgrade is pending. A reply that
+		// comes back for an older generation must not become the current socket.
+		const generation = this.generation;
 		try {
 			const res = await fetch(`${bound.origin}/streaming`, {
 				redirect: "manual",
@@ -219,6 +222,18 @@ export class MisskeyStream {
 				},
 			});
 			const ws = res.webSocket;
+			if (this.generation !== generation || this.ws !== null) {
+				// Stale reply: drop the socket it carries and leave state alone.
+				if (ws !== null) {
+					ws.accept();
+					try {
+						ws.close(1000, "stale");
+					} catch {
+						// already closed
+					}
+				}
+				return;
+			}
 			if (ws === null) {
 				throw new Error(`streaming upgrade failed ${res.status}`);
 			}
@@ -247,8 +262,15 @@ export class MisskeyStream {
 				}),
 			);
 		} catch (error) {
+			if (this.generation !== generation) {
+				// A failure of a stale attempt says nothing about the new binding.
+				return;
+			}
 			this.ws = null;
 			this.lastError = String(error);
+			return;
+		}
+		if (this.generation !== generation) {
 			return;
 		}
 		try {

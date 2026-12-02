@@ -252,4 +252,67 @@ describe("MisskeyStream", () => {
 		await catchUp();
 		expect(storage.data.get("lastId")).toBe("n-002");
 	});
+
+	function fakeSocket() {
+		return {
+			accepted: false,
+			closed: false,
+			accept() {
+				this.accepted = true;
+			},
+			close() {
+				this.closed = true;
+			},
+			send() {},
+			addEventListener() {},
+		};
+	}
+
+	async function connectWithHeldUpgrade(webSocket: unknown, status: number) {
+		let release: () => void = () => undefined;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const base = fetch as unknown as (
+			url: string,
+			init?: RequestInit,
+		) => Promise<Response>;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (url: string, init?: RequestInit) => {
+				if (url.endsWith("/streaming")) {
+					await gate;
+					return { webSocket, status } as unknown as Response;
+				}
+				return base(url, init);
+			}),
+		);
+		await bind();
+		const connecting = (
+			stream as unknown as { ensureConnected(): Promise<void> }
+		).ensureConnected();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		// The binding is replaced while the upgrade is pending.
+		await stream.fetch(
+			new Request("https://stream.internal/stream/clear", { method: "POST" }),
+		);
+		release();
+		await connecting;
+	}
+
+	it("does not adopt a socket whose upgrade finished after the binding changed", async () => {
+		const ws = fakeSocket();
+		await connectWithHeldUpgrade(ws, 101);
+		const inner = stream as unknown as { ws: unknown; lastError: unknown };
+		expect(inner.ws).toBeNull();
+		expect(ws.closed).toBe(true);
+		expect(inner.lastError).toBeNull();
+	});
+
+	it("does not record a failed upgrade from an old binding as the new state", async () => {
+		await connectWithHeldUpgrade(null, 500);
+		const inner = stream as unknown as { ws: unknown; lastError: unknown };
+		expect(inner.ws).toBeNull();
+		expect(inner.lastError).toBeNull();
+	});
 });

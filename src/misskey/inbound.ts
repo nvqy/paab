@@ -183,7 +183,7 @@ async function releaseNote(db: D1Database, noteId: string): Promise<void> {
  * (a webhook retry after a failure that came after the question was stored)
  * therefore hits the same row instead of storing a second question.
  */
-async function questionIdForNote(noteId: string): Promise<string> {
+export async function questionIdForNote(noteId: string): Promise<string> {
 	const digest = new Uint8Array(
 		await crypto.subtle.digest(
 			"SHA-256",
@@ -210,6 +210,26 @@ function json(status: number, outcome: string): Response {
  * does not retry. Accepted instructions go through the normal bridge policy
  * (allow rules, daily limit) as a question from the configured sender agent.
  */
+/**
+ * Writes an audit row unless one for the same event and message exists, so a
+ * redelivery that completes earlier work never doubles the audit trail.
+ */
+async function recordAuditOnce(
+	db: D1Database,
+	config: AuditBodyConfig,
+	event: Parameters<typeof recordAuditEvent>[2],
+): Promise<void> {
+	const existing = await db
+		.prepare(
+			"SELECT 1 AS found FROM audit_log WHERE event_type = ? AND message_id = ? LIMIT 1",
+		)
+		.bind(event.eventType, event.messageId ?? null)
+		.first<{ found: number }>();
+	if (existing === null) {
+		await recordAuditEvent(db, config, event);
+	}
+}
+
 export async function handleMisskeyWebhook(
 	request: Request,
 	db: D1Database,
@@ -305,18 +325,6 @@ export async function handleMisskeyWebhook(
 	try {
 		const questionId =
 			noteId === null ? newId() : await questionIdForNote(noteId);
-		if (noteId !== null) {
-			const stored = await db
-				.prepare("SELECT 1 AS found FROM messages WHERE id = ?")
-				.bind(questionId)
-				.first<{ found: number }>();
-			if (stored !== null) {
-				// An earlier delivery already stored this note's question but
-				// failed before marking the note done. Finish it, do not repeat it.
-				await finishNote(db, noteId);
-				return json(200, "duplicate");
-			}
-		}
 		const handle =
 			typeof user.host === "string" && user.host.length > 0
 				? `@${user.username}@${user.host}`
@@ -334,6 +342,53 @@ export async function handleMisskeyWebhook(
 			categoryName: category.name,
 			now,
 		});
+		if (noteId !== null) {
+			const stored = await db
+				.prepare("SELECT status, to_agent_id FROM messages WHERE id = ?")
+				.bind(questionId)
+				.first<{ status: string; to_agent_id: string | null }>();
+			if (stored !== null) {
+				// An earlier delivery already stored this note's question but
+				// failed before it finished. Complete what is missing (audit row
+				// and wake) without storing the question again, then finish.
+				if (stored.status === "blocked") {
+					if (!decision.allowed) {
+						await recordAuditOnce(db, options.audit, {
+							eventType: "question_blocked",
+							occurredAt: now,
+							fromAgentId: config.senderAgentId,
+							toAgentId: decision.toAgentId,
+							categoryId: decision.categoryId,
+							reasonCode: decision.reasonCode,
+							messageId: questionId,
+							body,
+						});
+					}
+				} else if (stored.to_agent_id !== null) {
+					await recordAuditOnce(db, options.audit, {
+						eventType: "question_accepted",
+						occurredAt: now,
+						fromAgentId: config.senderAgentId,
+						toAgentId: stored.to_agent_id,
+						categoryId: config.categoryId,
+						messageId: questionId,
+						body,
+					});
+					if (stored.status === "pending") {
+						await notifyAgentImmediately(db, {
+							agentId: stored.to_agent_id,
+							now,
+							audit: options.audit,
+							waitUntil: options.waitUntil,
+							fetcher: options.fetcher,
+							allowInsecureLocalhost: options.allowInsecureLocalhost,
+						});
+					}
+				}
+				await finishNote(db, noteId);
+				return json(200, "duplicate");
+			}
+		}
 		if (decision.allowed) {
 			const submitted = await submitQuestion(db, {
 				questionId,
@@ -344,9 +399,6 @@ export async function handleMisskeyWebhook(
 				now,
 			});
 			if (submitted.ok) {
-				if (noteId !== null) {
-					await finishNote(db, noteId);
-				}
 				await recordAuditEvent(db, options.audit, {
 					eventType: "question_accepted",
 					occurredAt: now,
@@ -364,6 +416,9 @@ export async function handleMisskeyWebhook(
 					fetcher: options.fetcher,
 					allowInsecureLocalhost: options.allowInsecureLocalhost,
 				});
+				if (noteId !== null) {
+					await finishNote(db, noteId);
+				}
 				return json(200, "accepted");
 			}
 			if (noteId !== null) {
@@ -384,9 +439,6 @@ export async function handleMisskeyWebhook(
 			categoryId: decision.categoryId,
 			now,
 		});
-		if (noteId !== null) {
-			await finishNote(db, noteId);
-		}
 		await recordAuditEvent(db, options.audit, {
 			eventType: "question_blocked",
 			occurredAt: now,
@@ -397,6 +449,9 @@ export async function handleMisskeyWebhook(
 			messageId: questionId,
 			body,
 		});
+		if (noteId !== null) {
+			await finishNote(db, noteId);
+		}
 		return json(200, "blocked");
 	} catch (error) {
 		if (noteId !== null) {

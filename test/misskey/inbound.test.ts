@@ -8,6 +8,7 @@ import {
 	parseInstruction,
 	saveMisskeyInbound,
 } from "../../src/misskey";
+import { questionIdForNote } from "../../src/misskey/inbound";
 import type { Agent, Category } from "../../src/types";
 import { createTestDb } from "../helpers/db";
 import { seedAgent, seedCategory, T0 } from "../helpers/fixtures";
@@ -279,6 +280,45 @@ describe("duplicate delivery and configuration", () => {
 		expect(await (await post(body)).json()).toEqual({ outcome: "duplicate" });
 		expect(await questions()).toHaveLength(1);
 		expect(await (await post(body)).json()).toEqual({ outcome: "duplicate" });
+	});
+
+	it("completes the audit row and the wake when a redelivery finds the stored question", async () => {
+		await configure(muse.id);
+		await db
+			.prepare(
+				`INSERT INTO agent_webhooks (agent_id, url, auth_mode, secret, created_at, updated_at)
+				VALUES (?, 'https://hook.example/wake', 'bearer_header', 's3cret', ?, ?)`,
+			)
+			.bind(muse.id, T0, T0)
+			.run();
+		const body = payload("@paabbot hi");
+		(body.body.note as Record<string, unknown>).id = "note-crashed";
+		// A first delivery stored the question and died before the audit row,
+		// the wake and the note's done mark.
+		const id = await questionIdForNote("note-crashed");
+		await db
+			.prepare(
+				`INSERT INTO messages (id, kind, from_agent_id, to_agent_id, category_id, body, status, created_at, expires_at)
+				VALUES (?, 'question', ?, ?, ?, 'stored', 'pending', ?, ?)`,
+			)
+			.bind(id, sender.id, muse.id, category.id, T0, T0 + 86_400_000)
+			.run();
+		const count = async (sql: string) =>
+			(await db.prepare(sql).first<{ n: number }>())?.n;
+		const audits =
+			"SELECT count(*) AS n FROM audit_log WHERE event_type = 'question_accepted'";
+		const wakes = "SELECT count(*) AS n FROM webhook_deliveries";
+		expect(await count(audits)).toBe(0);
+
+		expect(await (await post(body)).json()).toEqual({ outcome: "duplicate" });
+		expect(await questions()).toHaveLength(1);
+		expect(await count(audits)).toBe(1);
+		expect(await count(wakes)).toBe(1);
+
+		// A further redelivery adds nothing.
+		expect(await (await post(body)).json()).toEqual({ outcome: "duplicate" });
+		expect(await count(audits)).toBe(1);
+		expect(await count(wakes)).toBe(1);
 	});
 
 	it("asks for a retry while another delivery holds the claim, and takes over a stale one", async () => {
