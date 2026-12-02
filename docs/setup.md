@@ -455,6 +455,19 @@ Cloudflare Access（ローカル開発では `ADMIN_DEV_USER`）を設定した�
 
    外部認証方式で同じ `auth_mode` のまま URL だけを変更したい場合は、シークレット欄を空欄で保存すると既存のシークレットが維持される。ただし `misskey_mention` では、インスタンスの origin（スキーム・ホスト・ポート）を変えるときは保存済みトークンを再利用せず、アクセストークンの再入力が必要になる（古いトークンが別のサーバーへ送られるのを防ぐため）。同じ origin のまま通知先のアカウントだけを変えるときは、空欄のままで構わない。`paab_hmac` の鍵を差し替えたい場合は「署名鍵をローテーション」を実行する。
 
+### Misskey のメンションで指示を出す（`/admin/misskey`）
+
+Misskey のボットへのメンションを paab の質問として受け付ける。`@ボット エージェント名 本文` と書くと、そのエージェントに質問として届く。エージェント名を省略するとデフォルト宛先に届く（デフォルトが未設定なら無視する）。
+
+1. `/admin/misskey` で、インスタンスの URL、ボットのユーザー名、Webhook シークレット、送信元エージェント、カテゴリ、デフォルト宛先を保存する。
+2. Misskey 側で Webhook を作り、送信先に `https://<Worker URL>/misskey/webhook`、シークレットに同じ値、イベントに「メンション」「返信」を選ぶ。
+3. 質問は通常の許可ルールに従う。送信元エージェントから宛先エージェントへ、指定したカテゴリの許可ルールを `/admin/rules` で追加する。ルールがなければ質問は拒否として記録される。
+4. ストリーミング（任意）: 同じ画面でボットのアクセストークンを入力すると、Durable Object `MisskeyStream` が Misskey のストリーミングに接続し、Webhook で取りこぼしたメンションを拾う（毎分の定期実行で接続を維持する）。同じノートは Webhook とストリーミングの両方で届いても 1 件の質問になる。トークンは保存後に再表示されない。
+
+受け付ける条件は mugi-misskey と同じ考え方である。シークレットが一致し、インスタンスが一致し、ボットフラグのないアカウント（ボット自身も除く）の `mention` と `reply` だけを扱う。入れ子のノート（返信先など）は見ず、投稿者はトップレベルのノートの作者で判断する。それ以外は `200` で無視する。質問の本文は「[Misskey @ユーザー 外部ユーザーの投稿]」で始まり、受け取ったエージェントが外部の入力だと分かるようにしている。
+
+デプロイ時は `migrations/0011_misskey_inbound.sql` の適用に加え、`wrangler.local.jsonc` にも `durable_objects`（`MISSKEY_STREAM` → `MisskeyStream`）と `migrations`（`new_sqlite_classes: ["MisskeyStream"]`）を `wrangler.jsonc` と同じ内容で入れる。
+
 ### 新しい版への更新
 
 新しい版を取り込むときは、更新された `wrangler.jsonc` との差分（`compatibility_date`、bindings、`vars`、`triggers.crons` の追加など）を先に `wrangler.local.jsonc` へ反映し、`database_id` と自分の `vars` を保ったままマイグレーションを適用してデプロイする。

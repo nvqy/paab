@@ -36,6 +36,11 @@ export const ADMIN_NAV_TABS: readonly AdminNavTab[] = [
 		description: "エージェントから提出された説明文の審査・承認。",
 	},
 	{
+		href: "/admin/misskey",
+		label: "Misskey",
+		description: "Misskey のボットへのメンションを質問として受け付ける設定。",
+	},
+	{
 		href: "/admin/adminbot",
 		label: "管理者ボット",
 		description: "管理者ボットの指名と本文閲覧・最高管理者権限の設定。",

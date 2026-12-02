@@ -44,6 +44,8 @@ export function migrationByName(name: string): D1Migration {
 
 // Children before parents, so that foreign keys hold while emptying.
 const TABLES = [
+	"misskey_seen_notes",
+	"misskey_inbound",
 	"webhook_deliveries",
 	"agent_webhooks",
 	"pending_descriptions",

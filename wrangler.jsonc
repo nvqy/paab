@@ -19,6 +19,10 @@
 		"CF_ACCESS_TEAM_DOMAIN": "",
 		"CF_ACCESS_AUD": ""
 	},
+	"durable_objects": {
+		"bindings": [{ "name": "MISSKEY_STREAM", "class_name": "MisskeyStream" }]
+	},
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["MisskeyStream"] }],
 	"triggers": {
 		"crons": ["* * * * *", "0 * * * *"]
 	}

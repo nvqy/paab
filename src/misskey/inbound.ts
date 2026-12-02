@@ -1,0 +1,302 @@
+import type { AuditBodyConfig } from "../audit";
+import { recordAuditEvent } from "../audit";
+import { newId } from "../db";
+import { recordBlockedQuestion, submitQuestion } from "../inbox";
+import { notifyAgentImmediately, type WebhookFetcher } from "../notify";
+import { checkQuestion } from "../policy";
+import type { UnixMillis } from "../types";
+
+export const MISSKEY_WEBHOOK_PATH = "/misskey/webhook";
+export const MISSKEY_QUESTION_MAX_LENGTH = 2000;
+const SEEN_NOTE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Misskey webhook event types that carry an instruction for the bot. */
+export const MISSKEY_INSTRUCTION_EVENTS = ["mention", "reply"] as const;
+
+export interface MisskeyInboundConfig {
+	instanceOrigin: string;
+	botUsername: string;
+	hookSecret: string;
+	senderAgentId: string;
+	categoryId: string;
+	defaultAgentId: string | null;
+}
+
+interface ConfigRow {
+	instance_origin: string;
+	bot_username: string;
+	hook_secret: string;
+	sender_agent_id: string;
+	category_id: string;
+	default_agent_id: string | null;
+}
+
+export async function loadMisskeyInboundConfig(
+	db: D1Database,
+): Promise<MisskeyInboundConfig | null> {
+	const row = await db
+		.prepare("SELECT * FROM misskey_inbound WHERE id = 1")
+		.first<ConfigRow>();
+	if (row === null) {
+		return null;
+	}
+	return {
+		instanceOrigin: row.instance_origin,
+		botUsername: row.bot_username,
+		hookSecret: row.hook_secret,
+		senderAgentId: row.sender_agent_id,
+		categoryId: row.category_id,
+		defaultAgentId: row.default_agent_id,
+	};
+}
+
+export interface ParsedInstruction {
+	/** Agent name written in the mention, or null to use the default. */
+	agentName: string | null;
+	text: string;
+}
+
+function escapeRegExp(value: string): string {
+	return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Splits "@bot <agent> <text>" into the optional agent name and the text.
+ * `agentNames` are the registered agent names; only an exact match of the
+ * first word counts as an agent, otherwise the whole text is the instruction
+ * for the default agent. Returns null when no text is left.
+ */
+export function parseInstruction(
+	rawText: string,
+	botUsername: string,
+	agentNames: ReadonlySet<string>,
+): ParsedInstruction | null {
+	const mention = new RegExp(
+		`@${escapeRegExp(botUsername)}(?:@[0-9A-Za-z.-]+)?(?![0-9A-Za-z_])`,
+		"i",
+	);
+	let text = rawText.replace(mention, " ").trim();
+	let agentName: string | null = null;
+	const first = /^@?(\S+)(?:\s+|$)/.exec(text);
+	if (first?.[1] !== undefined && agentNames.has(first[1])) {
+		agentName = first[1];
+		text = text.slice(first[0].length).trim();
+	}
+	if (text.length === 0) {
+		return null;
+	}
+	return { agentName, text };
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+	const enc = new TextEncoder();
+	const x = enc.encode(a);
+	const y = enc.encode(b);
+	let diff = x.length ^ y.length;
+	const len = Math.max(x.length, y.length);
+	for (let i = 0; i < len; i++) {
+		diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
+	}
+	return diff === 0;
+}
+
+interface MisskeyUser {
+	username?: unknown;
+	host?: unknown;
+	isBot?: unknown;
+}
+
+interface WebhookPayload {
+	server?: unknown;
+	type?: unknown;
+	body?: { note?: { id?: unknown; text?: unknown; user?: MisskeyUser } };
+}
+
+export interface MisskeyInboundOptions {
+	audit: AuditBodyConfig;
+	waitUntil?: (promise: Promise<unknown>) => void;
+	fetcher?: WebhookFetcher;
+	allowInsecureLocalhost?: boolean;
+}
+
+export type MisskeyInboundOutcome =
+	| "accepted"
+	| "ignored"
+	| "blocked"
+	| "limit";
+
+function json(status: number, outcome: string): Response {
+	return Response.json({ outcome }, { status });
+}
+
+/**
+ * Handles a Misskey webhook POST (and streaming relays in the same shape).
+ *
+ * Access control follows mugi-misskey: the shared secret in
+ * `X-Misskey-Hook-Secret` must match, only events judged on the acting
+ * user (the top-level note's author) count, and bot-flagged accounts and the
+ * bot itself are dropped. Everything else is ignored with 200 so Misskey
+ * does not retry. Accepted instructions go through the normal bridge policy
+ * (allow rules, daily limit) as a question from the configured sender agent.
+ */
+export async function handleMisskeyWebhook(
+	request: Request,
+	db: D1Database,
+	now: UnixMillis,
+	options: MisskeyInboundOptions,
+): Promise<Response> {
+	if (request.method !== "POST") {
+		return new Response("method not allowed", { status: 405 });
+	}
+	const config = await loadMisskeyInboundConfig(db);
+	if (config === null) {
+		return new Response("not found", { status: 404 });
+	}
+	const secret = request.headers.get("X-Misskey-Hook-Secret");
+	if (secret === null || !constantTimeEqual(secret, config.hookSecret)) {
+		return new Response("unauthorized", { status: 401 });
+	}
+	let payload: WebhookPayload;
+	try {
+		payload = (await request.json()) as WebhookPayload;
+	} catch {
+		return new Response("invalid json", { status: 400 });
+	}
+	if (typeof payload !== "object" || payload === null) {
+		return new Response("invalid json", { status: 400 });
+	}
+	if (
+		typeof payload.server !== "string" ||
+		payload.server.replace(/\/$/, "") !== config.instanceOrigin
+	) {
+		return new Response("unknown server", { status: 403 });
+	}
+	if (
+		typeof payload.type !== "string" ||
+		!(MISSKEY_INSTRUCTION_EVENTS as readonly string[]).includes(payload.type)
+	) {
+		return json(200, "ignored");
+	}
+	const note = payload.body?.note;
+	const user = note?.user;
+	if (
+		typeof note?.text !== "string" ||
+		typeof user?.username !== "string" ||
+		user.isBot === true ||
+		(user.username === config.botUsername && (user.host ?? null) === null)
+	) {
+		return json(200, "ignored");
+	}
+
+	const agents = await db
+		.prepare("SELECT id, name FROM agents")
+		.all<{ id: string; name: string }>();
+	const names = new Map(agents.results.map((a) => [a.name, a.id]));
+	const parsed = parseInstruction(
+		note.text,
+		config.botUsername,
+		new Set(names.keys()),
+	);
+	if (parsed === null) {
+		return json(200, "ignored");
+	}
+	let toAgentName = parsed.agentName;
+	if (toAgentName === null) {
+		const fallback = agents.results.find((a) => a.id === config.defaultAgentId);
+		if (fallback === undefined) {
+			return json(200, "ignored");
+		}
+		toAgentName = fallback.name;
+	}
+	if (typeof note.id === "string" && note.id.length > 0) {
+		const claimed = await db
+			.prepare(
+				"INSERT OR IGNORE INTO misskey_seen_notes (note_id, seen_at) VALUES (?, ?)",
+			)
+			.bind(note.id, now)
+			.run();
+		if (claimed.meta.changes === 0) {
+			return json(200, "duplicate");
+		}
+		await db
+			.prepare("DELETE FROM misskey_seen_notes WHERE seen_at < ?")
+			.bind(now - SEEN_NOTE_TTL_MS)
+			.run();
+	}
+	const category = await db
+		.prepare("SELECT name FROM categories WHERE id = ?")
+		.bind(config.categoryId)
+		.first<{ name: string }>();
+	if (category === null) {
+		return json(200, "ignored");
+	}
+
+	const handle =
+		typeof user.host === "string" && user.host.length > 0
+			? `@${user.username}@${user.host}`
+			: `@${user.username}`;
+	// The body says plainly that this text comes from an outside Misskey user.
+	const body =
+		`[Misskey ${handle} より（外部ユーザーの投稿）] ${parsed.text}`.slice(
+			0,
+			MISSKEY_QUESTION_MAX_LENGTH,
+		);
+
+	const decision = await checkQuestion(db, {
+		fromAgentId: config.senderAgentId,
+		toAgentName,
+		categoryName: category.name,
+		now,
+	});
+	if (decision.allowed) {
+		const submitted = await submitQuestion(db, {
+			fromAgentId: config.senderAgentId,
+			toAgentId: decision.toAgentId,
+			categoryId: decision.categoryId,
+			body,
+			now,
+		});
+		if (submitted.ok) {
+			await recordAuditEvent(db, options.audit, {
+				eventType: "question_accepted",
+				occurredAt: now,
+				fromAgentId: config.senderAgentId,
+				toAgentId: decision.toAgentId,
+				categoryId: decision.categoryId,
+				messageId: submitted.questionId,
+				body,
+			});
+			await notifyAgentImmediately(db, {
+				agentId: decision.toAgentId,
+				now,
+				audit: options.audit,
+				waitUntil: options.waitUntil,
+				fetcher: options.fetcher,
+				allowInsecureLocalhost: options.allowInsecureLocalhost,
+			});
+			return json(200, "accepted");
+		}
+		return json(200, "limit");
+	}
+	if (decision.reasonCode === "daily_limit_exceeded") {
+		return json(200, "limit");
+	}
+	const questionId = newId();
+	await recordBlockedQuestion(db, {
+		questionId,
+		fromAgentId: config.senderAgentId,
+		toAgentId: decision.toAgentId,
+		categoryId: decision.categoryId,
+		now,
+	});
+	await recordAuditEvent(db, options.audit, {
+		eventType: "question_blocked",
+		occurredAt: now,
+		fromAgentId: config.senderAgentId,
+		toAgentId: decision.toAgentId,
+		categoryId: decision.categoryId,
+		reasonCode: decision.reasonCode,
+		messageId: questionId,
+		body,
+	});
+	return json(200, "blocked");
+}

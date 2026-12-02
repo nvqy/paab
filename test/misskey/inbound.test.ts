@@ -1,0 +1,247 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { AUDIT_BODY_RECORDING_DISABLED } from "../../src/audit";
+import { insertAllowRule } from "../../src/db";
+import {
+	getMisskeyInboundView,
+	handleMisskeyWebhook,
+	MISSKEY_WEBHOOK_PATH,
+	parseInstruction,
+	saveMisskeyInbound,
+} from "../../src/misskey";
+import type { Agent, Category } from "../../src/types";
+import { createTestDb } from "../helpers/db";
+import { seedAgent, seedCategory, T0 } from "../helpers/fixtures";
+
+const SECRET = "hook-secret-1";
+const ORIGIN = "https://misskey.example";
+
+let db: D1Database;
+let sender: Agent;
+let muse: Agent;
+let grok: Agent;
+let category: Category;
+
+async function configure(defaultAgentId: string | null) {
+	await db
+		.prepare(
+			`INSERT INTO misskey_inbound
+			(id, instance_origin, bot_username, hook_secret, sender_agent_id, category_id, default_agent_id, created_at, updated_at)
+			VALUES (1, ?, 'paabbot', ?, ?, ?, ?, ?, ?)`,
+		)
+		.bind(ORIGIN, SECRET, sender.id, category.id, defaultAgentId, T0, T0)
+		.run();
+}
+
+function payload(
+	text: string,
+	user: Record<string, unknown> = {
+		username: "alice",
+		host: null,
+		isBot: false,
+	},
+	type = "mention",
+) {
+	return { server: ORIGIN, type, body: { note: { text, user } } };
+}
+
+async function post(body: unknown, secret: string | null = SECRET) {
+	const headers = new Headers({ "Content-Type": "application/json" });
+	if (secret !== null) {
+		headers.set("X-Misskey-Hook-Secret", secret);
+	}
+	return handleMisskeyWebhook(
+		new Request(`https://paab.test${MISSKEY_WEBHOOK_PATH}`, {
+			method: "POST",
+			headers,
+			body: JSON.stringify(body),
+		}),
+		db,
+		T0,
+		{ audit: AUDIT_BODY_RECORDING_DISABLED },
+	);
+}
+
+async function questions() {
+	return (
+		await db
+			.prepare(
+				"SELECT to_agent_id, body, status FROM messages WHERE kind = 'question' ORDER BY created_at",
+			)
+			.all<{ to_agent_id: string; body: string; status: string }>()
+	).results;
+}
+
+beforeEach(async () => {
+	db = await createTestDb();
+	sender = await seedAgent(db, { name: "misskey" });
+	muse = await seedAgent(db, { name: "muse" });
+	grok = await seedAgent(db, { name: "grok-bot" });
+	category = await seedCategory(db, { name: "misskey" });
+	for (const to of [muse, grok]) {
+		await insertAllowRule(db, {
+			fromAgentId: sender.id,
+			toAgentId: to.id,
+			categoryId: category.id,
+			createdAt: T0,
+		}).run();
+	}
+});
+
+describe("parseInstruction", () => {
+	const names = new Set(["muse", "grok-bot"]);
+	it("takes a leading agent name and strips the bot mention", () => {
+		expect(
+			parseInstruction("@paabbot muse 今日の予定", "paabbot", names),
+		).toEqual({
+			agentName: "muse",
+			text: "今日の予定",
+		});
+		expect(
+			parseInstruction(
+				"@paabbot@misskey.example @grok-bot hi",
+				"paabbot",
+				names,
+			),
+		).toEqual({ agentName: "grok-bot", text: "hi" });
+	});
+	it("leaves the agent unset when the first word is not an agent", () => {
+		expect(parseInstruction("@paabbot 今日は?", "paabbot", names)).toEqual({
+			agentName: null,
+			text: "今日は?",
+		});
+	});
+	it("returns null when nothing is left", () => {
+		expect(parseInstruction("@paabbot", "paabbot", names)).toBeNull();
+		expect(parseInstruction("@paabbot muse", "paabbot", names)).toBeNull();
+	});
+});
+
+describe("handleMisskeyWebhook", () => {
+	it("is 404 until configured and 401 without the right secret", async () => {
+		expect((await post(payload("@paabbot hi"))).status).toBe(404);
+		await configure(muse.id);
+		expect((await post(payload("@paabbot hi"), null)).status).toBe(401);
+		expect((await post(payload("@paabbot hi"), "wrong")).status).toBe(401);
+		expect(await questions()).toEqual([]);
+	});
+
+	it("rejects another server", async () => {
+		await configure(muse.id);
+		const res = await post({
+			...payload("@paabbot hi"),
+			server: "https://evil.example",
+		});
+		expect(res.status).toBe(403);
+	});
+
+	it("routes to the named agent as a labelled question", async () => {
+		await configure(muse.id);
+		const res = await post(payload("@paabbot grok-bot 調べて"));
+		expect(await res.json()).toEqual({ outcome: "accepted" });
+		expect(await questions()).toEqual([
+			{
+				to_agent_id: grok.id,
+				body: "[Misskey @alice より（外部ユーザーの投稿）] 調べて",
+				status: "pending",
+			},
+		]);
+	});
+
+	it("falls back to the default agent, and ignores when none is set", async () => {
+		await configure(muse.id);
+		await post(
+			payload(
+				"@paabbot こんにちは",
+				{ username: "bob", host: "x.example", isBot: false },
+				"reply",
+			),
+		);
+		const [q] = await questions();
+		expect(q?.to_agent_id).toBe(muse.id);
+		expect(q?.body).toContain("@bob@x.example");
+
+		await db
+			.prepare("UPDATE misskey_inbound SET default_agent_id = NULL")
+			.run();
+		const res = await post(payload("@paabbot また"));
+		expect(await res.json()).toEqual({ outcome: "ignored" });
+		expect(await questions()).toHaveLength(1);
+	});
+
+	it("drops bot-flagged users, the bot itself, and other event types", async () => {
+		await configure(muse.id);
+		for (const body of [
+			payload("@paabbot hi", { username: "robo", host: null, isBot: true }),
+			payload("@paabbot hi", { username: "paabbot", host: null, isBot: false }),
+			payload("@paabbot hi", undefined, "follow"),
+		]) {
+			expect(await (await post(body)).json()).toEqual({ outcome: "ignored" });
+		}
+		expect(await questions()).toEqual([]);
+	});
+
+	it("applies bridge allow rules: no rule means a blocked question", async () => {
+		await configure(muse.id);
+		const lone = await seedAgent(db, { name: "lone" });
+		const res = await post(payload("@paabbot lone 質問"));
+		expect(await res.json()).toEqual({ outcome: "blocked" });
+		const [q] = await questions();
+		expect(q?.status).toBe("blocked");
+		expect(q?.to_agent_id).toBe(lone.id);
+	});
+});
+
+describe("duplicate delivery and configuration", () => {
+	it("turns one note delivered twice (webhook and stream) into one question", async () => {
+		await configure(muse.id);
+		const body = payload("@paabbot hi");
+		(body.body.note as Record<string, unknown>).id = "note1";
+		expect(await (await post(body)).json()).toEqual({ outcome: "accepted" });
+		expect(await (await post(body)).json()).toEqual({ outcome: "duplicate" });
+		expect(await questions()).toHaveLength(1);
+	});
+
+	it("saves config, keeps the stored secret on a blank save, and validates names", async () => {
+		const input = {
+			instanceUrl: ORIGIN,
+			botUsername: "@paabbot",
+			hookSecret: SECRET,
+			senderAgentName: "misskey",
+			categoryName: "misskey",
+			defaultAgentName: "muse",
+			now: T0,
+		};
+		expect(await saveMisskeyInbound(db, input)).toEqual({ ok: true });
+		expect(
+			await saveMisskeyInbound(db, {
+				...input,
+				hookSecret: "",
+				defaultAgentName: "",
+			}),
+		).toEqual({ ok: true });
+		expect(await getMisskeyInboundView(db)).toMatchObject({
+			instanceOrigin: ORIGIN,
+			botUsername: "paabbot",
+			senderAgentName: "misskey",
+			categoryName: "misskey",
+			defaultAgentName: null,
+		});
+		expect((await post(payload("@paabbot hi"))).status).toBe(200);
+		expect(
+			(await saveMisskeyInbound(db, { ...input, senderAgentName: "nobody" }))
+				.ok,
+		).toBe(false);
+		expect(
+			(
+				await saveMisskeyInbound(db, {
+					...input,
+					instanceUrl: "http://127.0.0.1",
+				})
+			).ok,
+		).toBe(false);
+		await db.prepare("DELETE FROM misskey_inbound").run();
+		expect(
+			(await saveMisskeyInbound(db, { ...input, hookSecret: "" })).ok,
+		).toBe(false);
+	});
+});
