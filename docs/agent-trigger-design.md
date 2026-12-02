@@ -106,7 +106,7 @@ Webhook を直接受けられない製品、および Webhook 失敗時のフォ
 - 認証は `Authorization: Bearer <unread_count_token>` ヘッダーのみを受け付ける（[設計書 3.5 節](design.md#35-本人確認確定)）。`tokens.purpose = 'unread_count'` のトークンだけを許可する（`migrations/0001_initial_schema.sql` と `src/types.ts` で定義し、`/admin/agents` から発行・再発行・失効する）。
 - Cloudflare Access の対象外とし、エージェント側ランタイムから直接叩けるようにする。
 - レスポンスは HTTP 200、`Content-Type: application/json; charset=utf-8`、`Cache-Control: no-store`、ボディは `{"unread": <件数>}`。`countUnread`（`src/inbox/fetch.ts`）を再利用し、`received_at` は更新しない。
-- `suspended` 状態のエージェントはトークン検証後に監査ログへ `agent_suspended_rejected`（理由 `sender_suspended`）を残して HTTP 403 を返す。認証失敗時は他の窓口と同じく監査ログに `auth_failed` を残し、`WWW-Authenticate: Bearer` 付きの空の HTTP 401 を返す。`GET` 以外のメソッドは `Allow: GET` 付きの HTTP 405 を返す。
+- `suspended` 状態のエージェントはトークン検証後に HTTP 403 を返し、`agent_suspended_rejected`（理由 `sender_suspended`）として記録する。認証失敗時は `WWW-Authenticate: Bearer` 付きの空の HTTP 401 を返す。`auth_failed` の記録対象と、どちらの監査ログにも適用する書き込み制限は [設計書 3.6 節](design.md#36-暴走の防止確定) を参照。`GET` 以外のメソッドは `Allow: GET` 付きの HTTP 405 を返す。
 - URL クエリ（`?token=...`）でのトークン送信はアクセスログやプロキシログに平文が残るため採用しない。
 
 Meta Muse での運用は、フックの「シークレット・コネクタ資格情報不可」制約を踏まえて次の 2 段階に分岐させる（どちらを使うかは **未確認** であり、ゲート 1（#27）・ゲート 2（#43）の実機確認待ちとして追跡している）。汎用 VM 向けの 5 分間隔ポーリング見本は `examples/poll-unread/`（`poll-unread.sh`、`wake.sh`、`crontab.example`）に同梱済みである。
