@@ -1,6 +1,4 @@
 #!/bin/sh
-# Poll paab GET /unread and invoke a wake script whenever unread messages exist.
-# Requires only POSIX sh, curl, and standard POSIX utilities.
 set -eu
 
 cr=$(printf '\r')
@@ -53,7 +51,6 @@ is_non_neg_int32() {
 	[ "$lo" -le 83647 ]
 }
 
-# 1. Validate PAAB_URL and strip trailing slashes.
 base_url=${PAAB_URL:-}
 while :; do
 	case "$base_url" in
@@ -77,7 +74,6 @@ case "$base_url" in
 		;;
 esac
 
-# 2. Validate numeric configuration.
 PAAB_CURL_TIMEOUT=${PAAB_CURL_TIMEOUT:-10}
 case "$PAAB_CURL_TIMEOUT" in
 	''|[!1-9]*|*[!0-9]*)
@@ -90,7 +86,6 @@ if ! is_non_neg_int32 "$PAAB_WAKE_COOLDOWN_SECONDS"; then
 	die "PAAB_WAKE_COOLDOWN_SECONDS must be an integer between 0 and 2147483647: $PAAB_WAKE_COOLDOWN_SECONDS"
 fi
 
-# 3. Resolve token from PAAB_UNREAD_TOKEN or PAAB_UNREAD_TOKEN_FILE.
 if [ -n "${PAAB_UNREAD_TOKEN:-}" ]; then
 	raw_token=$PAAB_UNREAD_TOKEN
 elif [ -n "${PAAB_UNREAD_TOKEN_FILE:-}" ]; then
@@ -127,7 +122,6 @@ case "$token" in
 		;;
 esac
 
-# 4. Resolve state file and wake script paths.
 PAAB_STATE_FILE=${PAAB_STATE_FILE:-"${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}/paab/unread-count"}
 
 script_path=$0
@@ -143,7 +137,6 @@ esac
 script_dir=$(CDPATH= cd -- "$(dirname -- "$script_path")" && pwd)
 PAAB_WAKE_SCRIPT=${PAAB_WAKE_SCRIPT:-"${script_dir}/wake.sh"}
 
-# 4.5. Acquire per-state-file lock so overlapping runs do not double-wake.
 state_dir=$(dirname -- "$PAAB_STATE_FILE")
 mkdir -p -- "$state_dir"
 lock_dir="${PAAB_STATE_FILE}.lock"
@@ -183,7 +176,6 @@ fi
 
 body=${curl_out%"$nl""$http_code"}
 
-# 6. Strictly parse {"unread": <non-negative integer>}.
 if ! unread=$(
 	LC_ALL=C awk '
 	{ text = (NR == 1 ? $0 : text "\n" $0) }
@@ -206,8 +198,6 @@ if ! is_non_neg_int "$unread"; then
 	die "invalid unread count parsed from response"
 fi
 
-# 7. Read previous state ("<count> <last_wake_epoch>", or legacy "<count>").
-# Default to 0 0 if missing, unreadable, or malformed.
 prev=0
 last_wake=0
 if [ -f "$PAAB_STATE_FILE" ] && [ -r "$PAAB_STATE_FILE" ]; then
@@ -269,7 +259,6 @@ write_state_atomic() {
 	fi
 }
 
-# 8. Wake whenever unread >= 1 (unless suppressed by cooldown), and update state atomically.
 if [ "$unread" -eq 0 ]; then
 	write_state_atomic "$PAAB_STATE_FILE" "0 0"
 else

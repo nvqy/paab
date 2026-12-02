@@ -43,7 +43,7 @@ function localD1Client(db: D1Database): D1Client {
 		async query(statement) {
 			return (await db.prepare(statement).all<Row>()).results;
 		},
-		async execute(statements) {
+		async executeTransaction(statements) {
 			await db.batch(statements.map((statement) => db.prepare(statement)));
 		},
 	};

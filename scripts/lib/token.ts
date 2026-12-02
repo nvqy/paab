@@ -4,18 +4,10 @@ import { insertChangeLogSql } from "./admin";
 import { CliError, type D1Client, sql } from "./sql";
 
 export interface IssuedToken {
-	/** The plaintext. Print it once and never store or log it. */
 	token: string;
-	/** Whether a valid token existed and has been revoked by this issue. */
 	revokedPrevious: boolean;
 }
 
-/**
- * Issues a participant token for the agent with this name. Any valid
- * participant token of the agent is revoked in the same transaction, so the
- * old one stops working the moment the new one exists. Only the hash reaches
- * the database.
- */
 export async function issueParticipantToken(
 	db: D1Client,
 	agentName: string,
@@ -46,7 +38,7 @@ export async function issueParticipantToken(
 		purpose: "participant",
 		now,
 	});
-	await db.execute([
+	await db.executeTransaction([
 		sql(
 			`UPDATE tokens SET revoked_at = ?
 			WHERE agent_id = ? AND purpose = 'participant' AND revoked_at IS NULL`,

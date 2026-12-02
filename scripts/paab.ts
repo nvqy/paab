@@ -1,11 +1,3 @@
-// Entry point of the management commands. It only does what needs Node:
-// reading arguments and files, running wrangler, and printing. The commands
-// themselves live in `scripts/lib`, where the tests run them against D1.
-//
-// This file is type-checked with the Node definitions through
-// tsconfig.scripts.json. `npm run seed` and the others bundle it with
-// esbuild before running it.
-
 import { execFile } from "node:child_process";
 import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -83,7 +75,7 @@ function wranglerClient(target: string[]): D1Client {
 		async query(statement) {
 			return parseWranglerRows(await wrangler(["--command", statement]));
 		},
-		async execute(statements) {
+		async executeTransaction(statements) {
 			const dir = await mkdtemp(join(tmpdir(), "paab-"));
 			try {
 				const file = join(dir, "statements.sql");

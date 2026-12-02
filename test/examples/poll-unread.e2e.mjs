@@ -19,10 +19,6 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../..");
 const pollScript = path.join(repoRoot, "examples/poll-unread/poll-unread.sh");
 
-/**
- * Starts a local HTTP server implementing the exact `GET /unread` contract
- * with programmable response behavior for failure and edge-case testing.
- */
 async function startMockUnreadServer(expectedToken) {
 	let mode = { kind: "count", unread: 0 };
 	const requests = [];
@@ -231,7 +227,6 @@ test("state transitions: 0->0, 0->2, 2->2, 2->1, 1->1, 1->3, 3->0, 0->1 and trai
 		PAAB_WAKE_SCRIPT: wake.scriptPath,
 	};
 
-	// 0 -> 0: does not wake
 	server.setCount(0);
 	let res = await runPoll(baseEnv);
 	assert.equal(res.status, 0, res.stderr);
@@ -239,7 +234,6 @@ test("state transitions: 0->0, 0->2, 2->2, 2->1, 1->1, 1->3, 3->0, 0->1 and trai
 	assert.equal(readFileSync(stateFile, "utf8").trim(), "0 0");
 	assert.equal(server.requests.at(-1)?.url, "/unread");
 
-	// 0 -> 2: wakes once with (2, 0) and env vars
 	server.setCount(2);
 	res = await runPoll(baseEnv);
 	assert.equal(res.status, 0, res.stderr);
@@ -248,7 +242,6 @@ test("state transitions: 0->0, 0->2, 2->2, 2->1, 1->1, 1->3, 3->0, 0->1 and trai
 	assert.equal(stateAfter2.count, 2);
 	assert.ok(stateAfter2.lastWake > 0);
 
-	// 2 -> 2: unchanged positive count still wakes with (2, 2)
 	server.setCount(2);
 	res = await runPoll(baseEnv);
 	assert.equal(res.status, 0, res.stderr);
@@ -260,7 +253,6 @@ test("state transitions: 0->0, 0->2, 2->2, 2->1, 1->1, 1->3, 3->0, 0->1 and trai
 	assert.equal(stateAfter2Again.count, 2);
 	assert.ok(stateAfter2Again.lastWake >= stateAfter2.lastWake);
 
-	// 2 -> 1: smaller positive count still wakes with (1, 2)
 	server.setCount(1);
 	res = await runPoll(baseEnv);
 	assert.equal(res.status, 0, res.stderr);
@@ -271,7 +263,6 @@ test("state transitions: 0->0, 0->2, 2->2, 2->1, 1->1, 1->3, 3->0, 0->1 and trai
 	]);
 	assert.equal(readState(stateFile).count, 1);
 
-	// 1 -> 1: simulates 1 -> read to 0 -> new message arrives (1) before next poll
 	server.setCount(1);
 	res = await runPoll(baseEnv);
 	assert.equal(res.status, 0, res.stderr);
@@ -283,7 +274,6 @@ test("state transitions: 0->0, 0->2, 2->2, 2->1, 1->1, 1->3, 3->0, 0->1 and trai
 	]);
 	assert.equal(readState(stateFile).count, 1);
 
-	// 1 -> 3: wakes with (3, 1)
 	server.setCount(3);
 	res = await runPoll(baseEnv);
 	assert.equal(res.status, 0, res.stderr);
@@ -296,14 +286,12 @@ test("state transitions: 0->0, 0->2, 2->2, 2->1, 1->1, 1->3, 3->0, 0->1 and trai
 	]);
 	assert.equal(readState(stateFile).count, 3);
 
-	// 3 -> 0: does not wake, resets state to 0 0
 	server.setCount(0);
 	res = await runPoll(baseEnv);
 	assert.equal(res.status, 0, res.stderr);
 	assert.equal(wake.readCalls().length, 5);
 	assert.equal(readFileSync(stateFile, "utf8").trim(), "0 0");
 
-	// 0 -> 1: wakes again with (1, 0)
 	server.setCount(1);
 	res = await runPoll(baseEnv);
 	assert.equal(res.status, 0, res.stderr);
@@ -346,14 +334,12 @@ test("PAAB_WAKE_COOLDOWN_SECONDS throttles repeated wakes until expiry, unread r
 		PAAB_WAKE_COOLDOWN_SECONDS: "60",
 	};
 
-	// t=1000, 0 -> 1: wakes immediately and records last_wake=1000
 	server.setCount(1);
 	let res = await runPoll(baseEnv);
 	assert.equal(res.status, 0, res.stderr);
 	assert.deepEqual(wake.readCalls(), ["arg1=1 arg2=0 env_cur=1 env_prev=0"]);
 	assert.equal(readFileSync(stateFile, "utf8").trim(), "1 1000");
 
-	// t=1059 (59s < 60s), 1 -> 1: suppressed, last_wake preserved
 	fakeDate.setEpoch(1059);
 	server.setCount(1);
 	res = await runPoll(baseEnv);
@@ -361,14 +347,12 @@ test("PAAB_WAKE_COOLDOWN_SECONDS throttles repeated wakes until expiry, unread r
 	assert.equal(wake.readCalls().length, 1);
 	assert.equal(readFileSync(stateFile, "utf8").trim(), "1 1000");
 
-	// t=1059 (still in cooldown), 1 -> 2: suppressed, count updated but last_wake not extended
 	server.setCount(2);
 	res = await runPoll(baseEnv);
 	assert.equal(res.status, 0, res.stderr);
 	assert.equal(wake.readCalls().length, 1);
 	assert.equal(readFileSync(stateFile, "utf8").trim(), "2 1000");
 
-	// t=1060 (60s >= 60s), 2 -> 2: cooldown expired, wakes again
 	fakeDate.setEpoch(1060);
 	server.setCount(2);
 	res = await runPoll(baseEnv);
@@ -379,7 +363,6 @@ test("PAAB_WAKE_COOLDOWN_SECONDS throttles repeated wakes until expiry, unread r
 	]);
 	assert.equal(readFileSync(stateFile, "utf8").trim(), "2 1060");
 
-	// t=1070, 2 -> 0: resets state to 0 0
 	fakeDate.setEpoch(1070);
 	server.setCount(0);
 	res = await runPoll(baseEnv);
@@ -387,7 +370,6 @@ test("PAAB_WAKE_COOLDOWN_SECONDS throttles repeated wakes until expiry, unread r
 	assert.equal(wake.readCalls().length, 2);
 	assert.equal(readFileSync(stateFile, "utf8").trim(), "0 0");
 
-	// t=1075 (15s after last wake, but unread dropped to 0): wakes immediately
 	fakeDate.setEpoch(1075);
 	server.setCount(1);
 	res = await runPoll(baseEnv);
@@ -399,7 +381,6 @@ test("PAAB_WAKE_COOLDOWN_SECONDS throttles repeated wakes until expiry, unread r
 	]);
 	assert.equal(readFileSync(stateFile, "utf8").trim(), "1 1075");
 
-	// Clock rollback (t=1000 < last_wake=1075): wakes instead of getting stuck
 	fakeDate.setEpoch(1000);
 	server.setCount(1);
 	res = await runPoll(baseEnv);
@@ -412,7 +393,6 @@ test("PAAB_WAKE_COOLDOWN_SECONDS throttles repeated wakes until expiry, unread r
 	]);
 	assert.equal(readFileSync(stateFile, "utf8").trim(), "1 1000");
 
-	// Failed wake does not start cooldown: next poll retries immediately
 	fakeDate.setEpoch(2000);
 	server.setCount(0);
 	res = await runPoll(baseEnv);
@@ -462,13 +442,11 @@ test("PAAB_WAKE_COOLDOWN_SECONDS works with system date and resets when unread d
 	assert.equal(firstState.count, 1);
 	assert.ok(firstState.lastWake > 0);
 
-	// Immediate second poll is suppressed by real system clock cooldown
 	res = await runPoll(baseEnv);
 	assert.equal(res.status, 0, res.stderr);
 	assert.equal(wake.readCalls().length, 1);
 	assert.equal(readFileSync(stateFile, "utf8").trim(), firstState.raw);
 
-	// Unread drops to 0 -> resets state, so subsequent 0 -> 1 wakes immediately
 	server.setCount(0);
 	res = await runPoll(baseEnv);
 	assert.equal(res.status, 0, res.stderr);
@@ -522,7 +500,6 @@ test("network errors, non-200 HTTP, and malformed JSON preserve state and recove
 		PAAB_WAKE_SCRIPT: wake.scriptPath,
 	};
 
-	// Establish initial state = "1 <timestamp>"
 	server.setCount(1);
 	let res = await runPoll(baseEnv);
 	assert.equal(res.status, 0, res.stderr);
@@ -531,7 +508,6 @@ test("network errors, non-200 HTTP, and malformed JSON preserve state and recove
 	assert.equal(initialState.count, 1);
 	assert.ok(initialState.lastWake > 0);
 
-	// Unreachable server (bind and immediately close an ephemeral port)
 	const deadServer = http.createServer();
 	await new Promise((resolve) => deadServer.listen(0, "127.0.0.1", resolve));
 	const deadPort = deadServer.address().port;
@@ -543,28 +519,24 @@ test("network errors, non-200 HTTP, and malformed JSON preserve state and recove
 	assert.equal(wake.readCalls().length, 1);
 	assert.equal(readFileSync(stateFile, "utf8").trim(), initialState.raw);
 
-	// HTTP 500
 	server.setStatus(500, "Internal Server Error");
 	res = await runPoll(baseEnv);
 	assert.notEqual(res.status, 0);
 	assert.equal(wake.readCalls().length, 1);
 	assert.equal(readFileSync(stateFile, "utf8").trim(), initialState.raw);
 
-	// HTTP 401 (wrong token)
 	server.setCount(5);
 	res = await runPoll({ ...baseEnv, PAAB_UNREAD_TOKEN: "wrong-token" });
 	assert.notEqual(res.status, 0);
 	assert.equal(wake.readCalls().length, 1);
 	assert.equal(readFileSync(stateFile, "utf8").trim(), initialState.raw);
 
-	// HTTP 403 (suspended agent)
 	server.setStatus(403, "agent suspended");
 	res = await runPoll(baseEnv);
 	assert.notEqual(res.status, 0);
 	assert.equal(wake.readCalls().length, 1);
 	assert.equal(readFileSync(stateFile, "utf8").trim(), initialState.raw);
 
-	// HTTP 302 redirect (even with JSON body) must be rejected
 	server.setStatus(302, '{"unread": 9}', {
 		Location: `${server.baseUrl}/other`,
 		"Cache-Control": "no-store",
@@ -574,7 +546,6 @@ test("network errors, non-200 HTTP, and malformed JSON preserve state and recove
 	assert.equal(wake.readCalls().length, 1);
 	assert.equal(readFileSync(stateFile, "utf8").trim(), initialState.raw);
 
-	// Malformed JSON variants
 	const malformedBodies = [
 		"",
 		"{}",
@@ -601,7 +572,6 @@ test("network errors, non-200 HTTP, and malformed JSON preserve state and recove
 		assert.equal(readFileSync(stateFile, "utf8").trim(), initialState.raw);
 	}
 
-	// Recovers immediately on the next valid poll (including multi-line whitespace JSON)
 	server.setRawBody('{\n  "unread" : 4\n}\r\n');
 	res = await runPoll(baseEnv);
 	assert.equal(res.status, 0, res.stderr);
@@ -615,7 +585,6 @@ test("network errors, non-200 HTTP, and malformed JSON preserve state and recove
 });
 
 test("PAAB_UNREAD_TOKEN_FILE (chmod 600), header escaping, and token validation", async (t) => {
-	// Include backslash and double quote to prove curl --config - escaping works end-to-end.
 	const specialToken = 'tok\\en"with$special`chars';
 	const server = await startMockUnreadServer(specialToken);
 	const dir = makeTempDir();
@@ -645,7 +614,6 @@ test("PAAB_UNREAD_TOKEN_FILE (chmod 600), header escaping, and token validation"
 	const persistedState = readState(stateFile);
 	assert.equal(persistedState.count, 2);
 
-	// Reject empty token file
 	const emptyFile = path.join(dir, "empty-token");
 	writeFileSync(emptyFile, "\r\n", "utf8");
 	chmodSync(emptyFile, 0o600);
@@ -658,7 +626,6 @@ test("PAAB_UNREAD_TOKEN_FILE (chmod 600), header escaping, and token validation"
 	});
 	assert.notEqual(res.status, 0);
 
-	// Reject embedded newline in token file
 	const multilineFile = path.join(dir, "multiline-token");
 	writeFileSync(multilineFile, "line1\nline2\n", "utf8");
 	chmodSync(multilineFile, 0o600);
@@ -671,7 +638,6 @@ test("PAAB_UNREAD_TOKEN_FILE (chmod 600), header escaping, and token validation"
 	});
 	assert.notEqual(res.status, 0);
 
-	// Reject NUL byte in token file
 	const nulFile = path.join(dir, "nul-token");
 	writeFileSync(nulFile, Buffer.from("abc\0def\n"));
 	chmodSync(nulFile, 0o600);
@@ -710,7 +676,6 @@ test("custom PAAB_WAKE_SCRIPT failure leaves state unchanged and retries on next
 
 	server.setCount(2);
 
-	// Non-executable wake script fails and does not create state file
 	let res = await runPoll({
 		HOME: dir,
 		PAAB_URL: server.baseUrl,
@@ -722,7 +687,6 @@ test("custom PAAB_WAKE_SCRIPT failure leaves state unchanged and retries on next
 	assert.match(res.stderr, /not an executable/);
 	assert.equal(existsSync(stateFile), false);
 
-	// Failing wake script leaves state file unchanged
 	res = await runPoll({
 		HOME: dir,
 		PAAB_URL: server.baseUrl,
@@ -736,7 +700,6 @@ test("custom PAAB_WAKE_SCRIPT failure leaves state unchanged and retries on next
 	]);
 	assert.equal(existsSync(stateFile), false);
 
-	// Next run with working custom wake script retries and persists state
 	res = await runPoll({
 		HOME: dir,
 		PAAB_URL: server.baseUrl,
@@ -764,7 +727,6 @@ test("corrupt or legacy state file and invalid numeric config handling", async (
 	const wake = createRecorderWakeScript(dir);
 	writeFileSync(stateFile, "not-a-number\n", "utf8");
 
-	// Invalid PAAB_CURL_TIMEOUT rejected without waking or modifying state
 	server.setCount(1);
 	for (const badTimeout of ["0", "-5", "abc", "05"]) {
 		const badRes = await runPoll({
@@ -782,7 +744,6 @@ test("corrupt or legacy state file and invalid numeric config handling", async (
 		);
 	}
 
-	// Invalid PAAB_WAKE_COOLDOWN_SECONDS rejected without waking or modifying state
 	for (const badCooldown of [
 		"-1",
 		"-5",
@@ -811,7 +772,6 @@ test("corrupt or legacy state file and invalid numeric config handling", async (
 	assert.deepEqual(wake.readCalls(), []);
 	assert.equal(readFileSync(stateFile, "utf8"), "not-a-number\n");
 
-	// Malformed state files default to 0 0 and are atomically repaired
 	for (const corruptState of [
 		"not-a-number\n",
 		"* *\n",
@@ -837,7 +797,6 @@ test("corrupt or legacy state file and invalid numeric config handling", async (
 		assert.ok(repaired.lastWake > 0);
 	}
 
-	// Legacy single-number state file preserves prev count and wakes immediately without cooldown
 	writeFileSync(stateFile, "2\n", "utf8");
 	server.setCount(2);
 	const legacyRes = await runPoll({
@@ -955,7 +914,6 @@ test("overlapping concurrent invocations sharing a state file invoke wake only o
 	};
 
 	const firstRun = runPoll(env);
-	// Wait until the first invocation has entered the wake script
 	const deadline = Date.now() + 3000;
 	while (!existsSync(startedFile) && Date.now() < deadline) {
 		await new Promise((r) => setTimeout(r, 20));

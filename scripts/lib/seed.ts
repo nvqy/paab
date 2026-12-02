@@ -8,9 +8,6 @@ import {
 import type { UnixMillis } from "../../src/types";
 import { CliError, type D1Client, sql } from "./sql";
 
-// Names and descriptions are normalized and validated with the shared
-// rules in src/policy/naming.ts, so that the admin operations (#29)
-// enforce exactly what the seed loader enforces.
 const name = z
 	.string()
 	.transform(normalizeName)
@@ -46,7 +43,6 @@ const seedSchema = z.strictObject({
 	),
 });
 
-/** The contents of a seed file (`paab.seed.example.json` shows one). */
 export type Seed = z.infer<typeof seedSchema>;
 
 export type SeedParseResult =
@@ -62,7 +58,6 @@ function formatPath(path: readonly PropertyKey[]): string {
 	return text || "(ファイル全体)";
 }
 
-/** Reports every name that appears more than once in `items`. */
 function findDuplicates(
 	names: string[],
 	pathOf: (index: number) => string,
@@ -83,7 +78,6 @@ function findDuplicates(
 	return errors;
 }
 
-/** Checks what the schema cannot: names must be unique and resolve. */
 function crossCheck(seed: Seed): string[] {
 	const agentNames = new Set(seed.agents.map((agent) => agent.name));
 	const categoryNames = new Set(seed.categories);
@@ -133,11 +127,6 @@ function crossCheck(seed: Seed): string[] {
 	return errors;
 }
 
-/**
- * Parses and validates the text of a seed file. Reports every problem found,
- * each prefixed with where it is in the file, rather than stopping at the
- * first one.
- */
 export function parseSeed(text: string): SeedParseResult {
 	let json: unknown;
 	try {
@@ -165,7 +154,6 @@ export function parseSeed(text: string): SeedParseResult {
 		: { ok: true, seed: parsed.data };
 }
 
-/** The INSERT statements for a valid seed, in foreign key order. */
 export function seedStatements(
 	seed: Seed,
 	now: UnixMillis,
@@ -224,11 +212,6 @@ export interface SeedSummary {
 	allowRules: number;
 }
 
-/**
- * Validates a seed file and loads it into an empty database. Throws a
- * `CliError` without touching the database when the file is invalid or the
- * database already holds agents, categories or rules.
- */
 export async function loadSeed(
 	db: D1Client,
 	text: string,
@@ -244,22 +227,19 @@ export async function loadSeed(
 		);
 	}
 
-	// audit_log is left out: a deployed Worker records failed authentication
-	// before anything is seeded. Tokens and messages cannot exist without
-	// agents.
-	const [existing = {}] = await db.query(
+	const [existingSeedCounts = {}] = await db.query(
 		`SELECT
 			(SELECT count(*) FROM agents) AS agents,
 			(SELECT count(*) FROM categories) AS categories,
 			(SELECT count(*) FROM allow_rules) AS allow_rules`,
 	);
-	if (Object.values(existing).some((count) => count !== 0)) {
+	if (Object.values(existingSeedCounts).some((count) => count !== 0)) {
 		throw new CliError(
-			`D1 にはすでにデータがあります（エージェント ${existing.agents} 件、カテゴリ ${existing.categories} 件、許可ルール ${existing.allow_rules} 件）。初期値の投入は空の D1 にだけ行えます。D1 は変更していません。`,
+			`D1 にはすでにデータがあります（エージェント ${existingSeedCounts.agents} 件、カテゴリ ${existingSeedCounts.categories} 件、許可ルール ${existingSeedCounts.allow_rules} 件）。初期値の投入は空の D1 にだけ行えます。D1 は変更していません。`,
 		);
 	}
 
-	await db.execute(seedStatements(parsed.seed, now, newId));
+	await db.executeTransaction(seedStatements(parsed.seed, now, newId));
 	return {
 		agents: parsed.seed.agents.length,
 		categories: parsed.seed.categories.length,
