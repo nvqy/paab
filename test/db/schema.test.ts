@@ -2028,6 +2028,8 @@ describe("agent_webhooks and webhook_deliveries (migration 0007)", () => {
 		const m6 = migrationByName("0006_pending_descriptions.sql");
 		const m7 = migrationByName("0007_webhooks.sql");
 		const m8 = migrationByName("0008_body_retention_indexes.sql");
+		const m9 = migrationByName("0009_message_available_at.sql");
+		const m10 = migrationByName("0010_misskey_wake.sql");
 
 		await applyD1Migrations(db, [m1, m2, m3, m4, m5, m6]);
 		const a = await seedAgent(db, { name: "existing-agent" });
@@ -2039,7 +2041,7 @@ describe("agent_webhooks and webhook_deliveries (migration 0007)", () => {
 			submittedAt: T0,
 		}).run();
 
-		await applyD1Migrations(db, [m1, m2, m3, m4, m5, m6, m7, m8]);
+		await applyD1Migrations(db, [m1, m2, m3, m4, m5, m6, m7, m8, m9, m10]);
 
 		const fkCheck = await db.prepare("PRAGMA foreign_key_check").all();
 		expect(fkCheck.results).toEqual([]);
@@ -2213,5 +2215,54 @@ describe("message available_at column (migration 0009)", () => {
 				.bind(delayedRejection.id)
 				.run(),
 		).rejects.toThrow(/STRICT|datatype/i);
+	});
+});
+
+describe("misskey_mention wake destination (migration 0010)", () => {
+	it("keeps existing webhooks when rebuilding agent_webhooks and enforces the misskey_handle rule", async () => {
+		const a = await seedAgent(db, { name: "muse" });
+		const b = await seedAgent(db, { name: "misskey" });
+		await upsertAgentWebhook(db, {
+			agentId: a.id,
+			url: "https://hooks.example.com/a",
+			authMode: "bearer_header",
+			secret: "bearer-secret",
+			createdAt: T0,
+			updatedAt: T0,
+		}).run();
+		const misskey: AgentWebhook = {
+			agentId: b.id,
+			url: "https://misskey.example",
+			authMode: "misskey_mention",
+			misskeyHandle: "@alice",
+			secret: "token",
+			createdAt: T0,
+			updatedAt: T0,
+		};
+		await upsertAgentWebhook(db, misskey).run();
+		const row = await db
+			.prepare("SELECT * FROM agent_webhooks WHERE agent_id = ?")
+			.bind(b.id)
+			.first<AgentWebhookRow>();
+		expect(row === null ? null : agentWebhookFromRow(row)).toEqual(misskey);
+
+		await expect(
+			db
+				.prepare(
+					`INSERT INTO agent_webhooks (agent_id, url, auth_mode, header_name, secret, created_at, updated_at, misskey_handle)
+					VALUES (?, 'https://misskey.example', 'misskey_mention', NULL, 's', ?, ?, NULL)`,
+				)
+				.bind(a.id, T0, T0)
+				.run(),
+		).rejects.toThrow();
+		await expect(
+			db
+				.prepare(
+					`INSERT INTO agent_webhooks (agent_id, url, auth_mode, header_name, secret, created_at, updated_at, misskey_handle)
+					VALUES (?, 'https://hooks.example.com/x', 'bearer_header', NULL, 's', ?, ?, '@alice')`,
+				)
+				.bind(a.id, T0, T0)
+				.run(),
+		).rejects.toThrow();
 	});
 });

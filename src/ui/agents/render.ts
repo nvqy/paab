@@ -52,6 +52,11 @@ const WEBHOOK_AUTH_MODE_OPTIONS: ReadonlyArray<{
 		value: "paab_hmac",
 		label: "paab 独自 HMAC (paab_hmac / 鍵を自動生成)",
 	},
+	{
+		value: "misskey_mention",
+		label:
+			"Misskey のメンション (タイムライン) (misskey_mention / ボットのトークン)",
+	},
 ];
 
 function renderDeliveryStatusBadge(status: WebhookDeliveryStatus): SafeHtml {
@@ -74,6 +79,7 @@ function renderWebhookSection(
 	const urlInputId = `webhook-url-${agent.id}`;
 	const modeInputId = `webhook-auth-mode-${agent.id}`;
 	const headerInputId = `webhook-header-name-${agent.id}`;
+	const misskeyHandleInputId = `webhook-misskey-handle-${agent.id}`;
 	const secretInputId = `webhook-secret-${agent.id}`;
 	const selectedMode: WebhookAuthMode =
 		webhook?.authMode ?? "standard_webhooks";
@@ -99,6 +105,11 @@ function renderWebhookSection(
 									webhook.authMode === "custom_header" &&
 									webhook.headerName !== null
 										? html` / ヘッダー名: <code>${webhook.headerName}</code>`
+										: false
+								}${
+									webhook.authMode === "misskey_mention" &&
+									webhook.misskeyHandle !== null
+										? html` / メンション先: <code>${webhook.misskeyHandle}</code>`
 										: false
 								}
 							</div>
@@ -166,6 +177,17 @@ function renderWebhookSection(
 							value="${webhook?.headerName ?? ""}"
 						>
 					</div>
+				</div>
+				<div class="field">
+					<label for="${misskeyHandleInputId}">Misskey メンション先 @ハンドル（<code>misskey_mention</code> のみ。URL欄はインスタンスのURL）</label>
+					<input
+						id="${misskeyHandleInputId}"
+						type="text"
+						name="misskey_handle"
+						maxlength="300"
+						placeholder="@alice または @alice@example.com"
+						value="${webhook?.misskeyHandle ?? ""}"
+					>
 				</div>
 				<div class="field">
 					<label for="${secretInputId}">認証シークレット（外部認証方式用）</label>

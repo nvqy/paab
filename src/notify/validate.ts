@@ -422,6 +422,59 @@ export function validateCustomHeaderName(
 	return { ok: true, headerName };
 }
 
+export type MisskeyHandleValidation =
+	| { ok: true; handle: string }
+	| { ok: false; message: string };
+
+const MISSKEY_HANDLE_PATTERN =
+	/^@[0-9a-z_]{1,20}(?:@[0-9a-z](?:[0-9a-z.-]{0,251}[0-9a-z])?)?$/i;
+
+/**
+ * Validates the Misskey @handle mentioned in the wake note: `@user` for a
+ * local account or `@user@host` for a remote one.
+ */
+export function validateMisskeyHandle(raw: string): MisskeyHandleValidation {
+	if (typeof raw !== "string") {
+		return {
+			ok: false,
+			message: "Misskeyのメンション先は文字列で指定してください",
+		};
+	}
+	const handle = raw.trim();
+	if (!MISSKEY_HANDLE_PATTERN.test(handle)) {
+		return {
+			ok: false,
+			message:
+				"Misskeyのメンション先は @ユーザー名 または @ユーザー名@ホスト の形式で指定してください",
+		};
+	}
+	return { ok: true, handle };
+}
+
+/**
+ * Validates the Misskey instance URL for `misskey_mention`: the SSRF checks of
+ * `validateWebhookUrl`, plus an origin-only URL (no path, query or fragment)
+ * because delivery always posts to `/api/notes/create` on that origin.
+ */
+export function validateMisskeyInstanceUrl(
+	raw: string,
+	options: ValidateWebhookUrlOptions = {},
+): WebhookUrlValidation {
+	const base = validateWebhookUrl(raw, options);
+	if (!base.ok) {
+		return base;
+	}
+	const parsed = new URL(base.url);
+	if (parsed.pathname !== "/" || parsed.search !== "" || parsed.hash !== "") {
+		return {
+			ok: false,
+			message:
+				"MisskeyのインスタンスURLはパスなしで指定してください（例: https://misskey.example）",
+		};
+	}
+	return { ok: true, url: parsed.origin };
+}
+
 /**
  * Decodes a Standard Webhooks `whsec_<base64>` secret into raw key bytes.
  * Returns `null` if the prefix, Base64 syntax, or decoded length (< 16 bytes)

@@ -4,6 +4,26 @@ import { decodeStandardWebhooksKey } from "./validate";
 /** Fixed bodyless wake payload; never includes message content or metadata. */
 export const WAKE_PAYLOAD = '{"event":"inbox_wake"}';
 
+/** Misskey endpoint that creates a note; posted to on the configured instance. */
+export const MISSKEY_NOTES_CREATE_PATH = "/api/notes/create";
+
+/** Fixed wake text for Misskey mention notes; never includes message content or metadata. */
+export const MISSKEY_WAKE_TEXT =
+	"[paab] 新着メッセージがあります。check_inbox で確認してください。";
+
+/**
+ * Builds the Misskey `notes/create` body for a wake: a timeline note
+ * (`visibility: "home"`) that mentions `misskeyHandle` (e.g. `@alice` or
+ * `@alice@example.com`) at the start of the text, so Misskey notifies that user.
+ * The access token travels in the Authorization header, not in this body.
+ */
+export function buildMisskeyWakeBody(misskeyHandle: string): string {
+	return JSON.stringify({
+		text: `${misskeyHandle} ${MISSKEY_WAKE_TEXT}`,
+		visibility: "home",
+	});
+}
+
 function toArrayBufferBytes(input: Uint8Array): Uint8Array<ArrayBuffer> {
 	const copy = new Uint8Array(new ArrayBuffer(input.byteLength));
 	copy.set(input);
@@ -72,7 +92,8 @@ export async function buildWebhookHeaders(
 			headers.set("webhook-signature", `v1,${bytesToBase64(digest)}`);
 			return headers;
 		}
-		case "bearer_header": {
+		case "bearer_header":
+		case "misskey_mention": {
 			headers.set("Authorization", `Bearer ${webhook.secret}`);
 			return headers;
 		}

@@ -10,6 +10,8 @@ import {
 	generatePaabWebhookSecret,
 	validateCustomHeaderName,
 	validateExternalSecret,
+	validateMisskeyHandle,
+	validateMisskeyInstanceUrl,
 	validateStandardWebhooksSecret,
 	validateWebhookUrl,
 } from "../notify";
@@ -41,6 +43,7 @@ export interface AgentWebhookSummary {
 	url: string;
 	authMode: WebhookAuthMode;
 	headerName: string | null;
+	misskeyHandle: string | null;
 	createdAt: UnixMillis;
 	updatedAt: UnixMillis;
 	latestDelivery: WebhookDeliverySummary | null;
@@ -50,6 +53,7 @@ export interface WebhookAuditSnapshot {
 	url: string;
 	authMode: WebhookAuthMode;
 	headerName: string | null;
+	misskeyHandle: string | null;
 }
 
 export interface ConfigureAgentWebhookInput {
@@ -57,6 +61,7 @@ export interface ConfigureAgentWebhookInput {
 	url: string;
 	authMode: WebhookAuthMode;
 	headerName?: string | null;
+	misskeyHandle?: string | null;
 	secret?: string | null;
 	actor: ChangeActor;
 	now: UnixMillis;
@@ -99,6 +104,7 @@ interface AgentWebhookSummaryRow {
 	header_name: string | null;
 	created_at: number;
 	updated_at: number;
+	misskey_handle: string | null;
 }
 
 function toAuditSnapshot(webhook: AgentWebhook): WebhookAuditSnapshot {
@@ -107,6 +113,8 @@ function toAuditSnapshot(webhook: AgentWebhook): WebhookAuditSnapshot {
 		authMode: webhook.authMode,
 		headerName:
 			webhook.authMode === "custom_header" ? webhook.headerName : null,
+		misskeyHandle:
+			webhook.authMode === "misskey_mention" ? webhook.misskeyHandle : null,
 	};
 }
 
@@ -135,6 +143,7 @@ function summaryFromRow(
 		url: row.url,
 		authMode,
 		headerName: authMode === "custom_header" ? row.header_name : null,
+		misskeyHandle: authMode === "misskey_mention" ? row.misskey_handle : null,
 		createdAt: row.created_at,
 		updatedAt: row.updated_at,
 		latestDelivery,
@@ -163,7 +172,7 @@ export async function listAgentWebhooks(
 ): Promise<AgentWebhookSummary[]> {
 	const [webhooksRes, deliveriesRes] = await db.batch([
 		db.prepare(
-			`SELECT agent_id, url, auth_mode, header_name, created_at, updated_at
+			`SELECT agent_id, url, auth_mode, header_name, created_at, updated_at, misskey_handle
 			FROM agent_webhooks
 			ORDER BY agent_id ASC`,
 		),
@@ -201,7 +210,7 @@ export async function getAgentWebhookSummary(
 	const [webhookRes, deliveryRes] = await db.batch([
 		db
 			.prepare(
-				`SELECT agent_id, url, auth_mode, header_name, created_at, updated_at
+				`SELECT agent_id, url, auth_mode, header_name, created_at, updated_at, misskey_handle
 				FROM agent_webhooks
 				WHERE agent_id = ?`,
 			)
@@ -229,6 +238,14 @@ export async function getAgentWebhookSummary(
 	);
 }
 
+function normalizedOrigin(url: string): string {
+	try {
+		return new URL(url).origin;
+	} catch {
+		return url;
+	}
+}
+
 /**
  * Creates or updates an agent's webhook configuration. Owner-only.
  * Records metadata only (never `secret`) in `change_log`.
@@ -251,7 +268,11 @@ export async function configureAgentWebhook(
 	}
 	const authMode = input.authMode;
 
-	const urlCheck = validateWebhookUrl(input.url, {
+	const urlCheck = (
+		authMode === "misskey_mention"
+			? validateMisskeyInstanceUrl
+			: validateWebhookUrl
+	)(input.url, {
 		allowInsecureLocalhost: input.allowInsecureLocalhost,
 	});
 	if (!urlCheck.ok) {
@@ -265,6 +286,15 @@ export async function configureAgentWebhook(
 			return fail("invalid_input", headerCheck.message);
 		}
 		validatedHeaderName = headerCheck.headerName;
+	}
+
+	let validatedMisskeyHandle: string | null = null;
+	if (authMode === "misskey_mention") {
+		const userCheck = validateMisskeyHandle(input.misskeyHandle ?? "");
+		if (!userCheck.ok) {
+			return fail("invalid_input", userCheck.message);
+		}
+		validatedMisskeyHandle = userCheck.handle;
 	}
 
 	const [agentRes, existingRes] = await db.batch([
@@ -296,14 +326,34 @@ export async function configureAgentWebhook(
 	} else {
 		const provided = input.secret ?? "";
 		if (provided.length === 0) {
-			if (existing !== null && existing.authMode === authMode) {
+			const sameOrigin =
+				existing !== null &&
+				normalizedOrigin(existing.url) === normalizedOrigin(urlCheck.url);
+			// A stored Misskey token is only reused for the origin it was saved
+			// for; otherwise it would be sent to whatever the new URL points at.
+			const reusable =
+				existing !== null &&
+				existing.authMode === authMode &&
+				(authMode !== "misskey_mention" || sameOrigin);
+			if (existing !== null && reusable) {
 				secret = existing.secret;
+			} else if (
+				existing !== null &&
+				existing.authMode === authMode &&
+				authMode === "misskey_mention"
+			) {
+				return fail(
+					"invalid_input",
+					"Misskey のインスタンスを変更するときは、ボットのアクセストークンを入力し直してください",
+				);
 			} else {
 				return fail(
 					"invalid_input",
 					authMode === "standard_webhooks"
 						? "Standard Webhooks のシークレット（whsec_...）を入力してください"
-						: "認証シークレットを入力してください",
+						: authMode === "misskey_mention"
+							? "Misskey ボットのアクセストークンを入力してください"
+							: "認証シークレットを入力してください",
 				);
 			}
 		} else if (authMode === "standard_webhooks") {
@@ -332,6 +382,22 @@ export async function configureAgentWebhook(
 			url: urlCheck.url,
 			authMode,
 			headerName: validatedHeaderName,
+			secret,
+			createdAt,
+			updatedAt: ctx.value.now,
+		};
+	} else if (authMode === "misskey_mention") {
+		if (validatedMisskeyHandle === null) {
+			return fail(
+				"invalid_input",
+				"Misskeyのメンション先（@ユーザー名）を指定してください",
+			);
+		}
+		nextWebhook = {
+			agentId: agentId.value,
+			url: urlCheck.url,
+			authMode,
+			misskeyHandle: validatedMisskeyHandle,
 			secret,
 			createdAt,
 			updatedAt: ctx.value.now,

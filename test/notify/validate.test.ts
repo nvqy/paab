@@ -4,6 +4,8 @@ import {
 	generatePaabWebhookSecret,
 	validateCustomHeaderName,
 	validateExternalSecret,
+	validateMisskeyHandle,
+	validateMisskeyInstanceUrl,
 	validateStandardWebhooksSecret,
 	validateWebhookUrl,
 } from "../../src/notify";
@@ -294,5 +296,58 @@ describe("webhook secrets validation and generation", () => {
 		expect(s1).toMatch(/^paab_whsec_[0-9a-f]{64}$/);
 		expect(s2).toMatch(/^paab_whsec_[0-9a-f]{64}$/);
 		expect(s1).not.toBe(s2);
+	});
+});
+
+describe("validateMisskeyInstanceUrl", () => {
+	it("accepts an origin-only public HTTPS URL and normalizes it", () => {
+		expect(validateMisskeyInstanceUrl("https://misskey.example")).toEqual({
+			ok: true,
+			url: "https://misskey.example",
+		});
+		expect(validateMisskeyInstanceUrl("https://misskey.example/")).toEqual({
+			ok: true,
+			url: "https://misskey.example",
+		});
+	});
+
+	it("rejects paths, queries, fragments, and SSRF targets", () => {
+		for (const raw of [
+			"https://misskey.example/api",
+			"https://misskey.example/?a=1",
+			"https://misskey.example/#x",
+			"https://127.0.0.1",
+			"http://misskey.example",
+		]) {
+			expect(validateMisskeyInstanceUrl(raw).ok, raw).toBe(false);
+		}
+	});
+});
+
+describe("validateMisskeyHandle", () => {
+	it("accepts local and remote @handles and trims whitespace", () => {
+		expect(validateMisskeyHandle(" @alice ")).toEqual({
+			ok: true,
+			handle: "@alice",
+		});
+		expect(validateMisskeyHandle("@alice_1@social.example.com")).toEqual({
+			ok: true,
+			handle: "@alice_1@social.example.com",
+		});
+	});
+
+	it("rejects missing @, user IDs, spaces, and symbols", () => {
+		for (const raw of [
+			"",
+			"alice",
+			"@",
+			"@a b",
+			"@alice@",
+			"@alice@-bad",
+			"@" + "a".repeat(21),
+			"9abcdefghi",
+		]) {
+			expect(validateMisskeyHandle(raw).ok, raw).toBe(false);
+		}
 	});
 });

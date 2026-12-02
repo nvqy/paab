@@ -31,6 +31,7 @@ import {
 	attemptWebhookDelivery,
 	DEFAULT_DUE_WEBHOOK_LIMIT,
 	enqueueWake,
+	MISSKEY_WAKE_TEXT,
 	notifyAgentImmediately,
 	processDueWebhooks,
 	purgeFinishedWebhookDeliveries,
@@ -210,6 +211,88 @@ describe("webhook delivery across all 4 auth modes", () => {
 			});
 		},
 	);
+});
+
+describe("misskey_mention wake delivery", () => {
+	it("posts a bodyless mention note to the instance notes/create endpoint with the token as Bearer", async () => {
+		const configured = await configureAgentWebhook(world.db, {
+			agentId: world.bob.agent.id,
+			url: "https://misskey.example",
+			authMode: "misskey_mention",
+			misskeyHandle: "@alice",
+			secret: "misskey-token-xyz",
+			actor: OWNER,
+			now: T0,
+		});
+		expect(configured.ok).toBe(true);
+
+		const deliveryId = await enqueueWake(world.db, {
+			agentId: world.bob.agent.id,
+			now: T0,
+		});
+		let capturedUrl = "";
+		let capturedInit: RequestInit | undefined;
+		const fetcher: WebhookFetcher = vi.fn(async (url, init) => {
+			capturedUrl = url;
+			capturedInit = init;
+			return new Response("{}", { status: 200 });
+		});
+		const outcome = await attemptWebhookDelivery(
+			world.db,
+			deliveryId as string,
+			{ now: T0, audit: AUDIT_BODY_RECORDING_DISABLED, fetcher },
+		);
+		expect(outcome).toEqual({ status: "delivered", attempts: 1 });
+		expect(capturedUrl).toBe("https://misskey.example/api/notes/create");
+		expect(capturedInit?.redirect).toBe("manual");
+		expect(JSON.parse(capturedInit?.body as string)).toEqual({
+			text: `@alice ${MISSKEY_WAKE_TEXT}`,
+			visibility: "home",
+		});
+		const headers = new Headers(capturedInit?.headers);
+		expect(headers.get("authorization")).toBe("Bearer misskey-token-xyz");
+		expect(capturedInit?.body as string).not.toContain("misskey-token-xyz");
+	});
+
+	it("redacts the token from recorded errors", async () => {
+		await configureAgentWebhook(world.db, {
+			agentId: world.bob.agent.id,
+			url: "https://misskey.example",
+			authMode: "misskey_mention",
+			misskeyHandle: "@alice",
+			secret: "misskey-token-xyz",
+			actor: OWNER,
+			now: T0,
+		});
+		const deliveryId = await enqueueWake(world.db, {
+			agentId: world.bob.agent.id,
+			now: T0,
+		});
+		const fetcher: WebhookFetcher = vi.fn(async () => {
+			throw new Error("boom misskey-token-xyz");
+		});
+		const outcome = await attemptWebhookDelivery(
+			world.db,
+			deliveryId as string,
+			{ now: T0, audit: AUDIT_BODY_RECORDING_DISABLED, fetcher },
+		);
+		expect(outcome.status).toBe("retry_scheduled");
+		const [delivery] = await listDeliveries(world.bob.agent.id);
+		expect(delivery?.lastError).not.toContain("misskey-token-xyz");
+	});
+
+	it("rejects an invalid Misskey handle at configuration time", async () => {
+		const result = await configureAgentWebhook(world.db, {
+			agentId: world.bob.agent.id,
+			url: "https://misskey.example",
+			authMode: "misskey_mention",
+			misskeyHandle: "alice",
+			secret: "t",
+			actor: OWNER,
+			now: T0,
+		});
+		expect(result.ok).toBe(false);
+	});
 });
 
 describe("4 webhook triggers and non-blocking execution", () => {

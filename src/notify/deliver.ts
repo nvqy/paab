@@ -7,8 +7,17 @@ import {
 } from "../db";
 import { BRIDGE_REJECTION_DELAY_MS } from "../inbox/constants";
 import type { AgentWebhook, UnixMillis, WebhookDelivery } from "../types";
-import { buildWebhookHeaders, WAKE_PAYLOAD } from "./sign";
-import { validateCustomHeaderName, validateWebhookUrl } from "./validate";
+import {
+	buildMisskeyWakeBody,
+	buildWebhookHeaders,
+	MISSKEY_NOTES_CREATE_PATH,
+	WAKE_PAYLOAD,
+} from "./sign";
+import {
+	validateCustomHeaderName,
+	validateMisskeyInstanceUrl,
+	validateWebhookUrl,
+} from "./validate";
 
 export const WEBHOOK_MAX_ATTEMPTS = 3;
 export const WEBHOOK_RETRY_DELAYS_MS = [0, 60_000, 300_000] as const;
@@ -113,6 +122,7 @@ interface JoinedDueWebhookRow extends WebhookDeliveryRow {
 	secret: string | null;
 	webhook_created_at: number | null;
 	webhook_updated_at: number | null;
+	misskey_handle: string | null;
 }
 
 function extractWebhookFromJoinedRow(
@@ -136,6 +146,7 @@ function extractWebhookFromJoinedRow(
 		secret: row.secret,
 		created_at: row.webhook_created_at,
 		updated_at: row.webhook_updated_at,
+		misskey_handle: row.misskey_handle,
 	});
 }
 
@@ -433,7 +444,10 @@ async function deliverLoadedWebhook(
 		return { status: "skipped", reason: "not_due" };
 	}
 
-	const urlCheck = validateWebhookUrl(webhook.url, { allowInsecureLocalhost });
+	const urlCheck =
+		webhook.authMode === "misskey_mention"
+			? validateMisskeyInstanceUrl(webhook.url, { allowInsecureLocalhost })
+			: validateWebhookUrl(webhook.url, { allowInsecureLocalhost });
 	if (!urlCheck.ok) {
 		return recordDeliveryFailure(
 			db,
@@ -459,24 +473,28 @@ async function deliverLoadedWebhook(
 		}
 	}
 
+	const isMisskey = webhook.authMode === "misskey_mention";
+	const requestUrl = isMisskey
+		? new URL(MISSKEY_NOTES_CREATE_PATH, urlCheck.url).toString()
+		: urlCheck.url;
+	const requestBody =
+		webhook.authMode === "misskey_mention"
+			? buildMisskeyWakeBody(webhook.misskeyHandle)
+			: WAKE_PAYLOAD;
+
 	let headers: Headers;
 	try {
-		headers = await buildWebhookHeaders(
-			webhook,
-			delivery.id,
-			now,
-			WAKE_PAYLOAD,
-		);
+		headers = await buildWebhookHeaders(webhook, delivery.id, now, requestBody);
 	} catch (error) {
 		return recordDeliveryFailure(db, delivery, webhook, error, now, audit);
 	}
 
 	let response: Response;
 	try {
-		response = await fetcher(urlCheck.url, {
+		response = await fetcher(requestUrl, {
 			method: "POST",
 			headers,
-			body: WAKE_PAYLOAD,
+			body: requestBody,
 			redirect: "manual",
 			signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
 		});
@@ -547,7 +565,8 @@ export async function attemptWebhookDelivery(
 				w.header_name,
 				w.secret,
 				w.created_at AS webhook_created_at,
-				w.updated_at AS webhook_updated_at
+				w.updated_at AS webhook_updated_at,
+				w.misskey_handle
 			FROM webhook_deliveries d
 			LEFT JOIN agents a ON a.id = d.agent_id
 			LEFT JOIN agent_webhooks w ON w.agent_id = d.agent_id
@@ -603,7 +622,8 @@ export async function processDueWebhooks(
 				w.header_name,
 				w.secret,
 				w.created_at AS webhook_created_at,
-				w.updated_at AS webhook_updated_at
+				w.updated_at AS webhook_updated_at,
+				w.misskey_handle
 			FROM webhook_deliveries d
 			JOIN agents a ON a.id = d.agent_id
 			JOIN agent_webhooks w ON w.agent_id = d.agent_id

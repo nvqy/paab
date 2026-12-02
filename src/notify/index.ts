@@ -22,15 +22,24 @@ export {
 	type WebhookAttemptOutcome,
 	type WebhookFetcher,
 } from "./deliver";
-export { buildWebhookHeaders, WAKE_PAYLOAD } from "./sign";
+export {
+	buildMisskeyWakeBody,
+	buildWebhookHeaders,
+	MISSKEY_NOTES_CREATE_PATH,
+	MISSKEY_WAKE_TEXT,
+	WAKE_PAYLOAD,
+} from "./sign";
 export {
 	type CustomHeaderNameValidation,
 	decodeStandardWebhooksKey,
 	generatePaabWebhookSecret,
+	type MisskeyHandleValidation,
 	type SecretValidation,
 	type ValidateWebhookUrlOptions,
 	validateCustomHeaderName,
 	validateExternalSecret,
+	validateMisskeyHandle,
+	validateMisskeyInstanceUrl,
 	validateStandardWebhooksSecret,
 	validateWebhookUrl,
 	type WebhookUrlValidation,
