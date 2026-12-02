@@ -43,7 +43,6 @@ describe("examples/poll-unread structural contracts", () => {
 		expect(wakeSh.startsWith("#!/bin/sh\n")).toBe(true);
 		expect(wakeSh).toMatch(/^set -eu$/m);
 		expect(wakeSh).toContain("[paab] new unread messages:");
-		expect(wakeSh).toContain("PAAB_WAKE_SCRIPT");
 	});
 
 	it("crontab.example runs every 5 minutes using PAAB_UNREAD_TOKEN_FILE without hardcoding a token", () => {

@@ -9,7 +9,6 @@ import {
 import { AUDIT_OUTCOMES, type AuditOutcome } from "../../src/types";
 import { CliError, type D1Client } from "./sql";
 
-/** The audit log options as typed on the command line. */
 export interface AuditLogOptions {
 	since?: string;
 	before?: string;
@@ -28,11 +27,6 @@ const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
 const DATE_TIME_WITH_OFFSET =
 	/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/;
 
-/**
- * Parses `2026-11-01` as local midnight, or a date and time that names its
- * offset (`2026-11-01T09:00+09:00`, `...Z`). A time without an offset is
- * refused rather than guessed.
- */
 export function parseTime(value: string, option: string): number {
 	const date = DATE_ONLY.exec(value);
 	const millis = date
@@ -64,7 +58,6 @@ function parseIdOption(
 	return id;
 }
 
-/** Turns command line options into the filter `#6` reads the log with. */
 export function auditLogFilter(options: AuditLogOptions): AuditLogFilter {
 	const filter: AuditLogFilter = {
 		fromAgentName: options.from,
@@ -101,7 +94,6 @@ export function auditLogFilter(options: AuditLogOptions): AuditLogFilter {
 	return filter;
 }
 
-/** Reads the log with the same query `queryAuditLog` runs on a binding. */
 export async function readAuditLog(
 	db: D1Client,
 	filter: AuditLogFilter,
@@ -112,7 +104,6 @@ export async function readAuditLog(
 	);
 }
 
-/** Formats UNIX milliseconds as local time with its offset. */
 export function formatTime(millis: number): string {
 	const date = new Date(millis);
 	const offset = -date.getTimezoneOffset();
@@ -123,12 +114,6 @@ export function formatTime(millis: number): string {
 	return `${local}${sign}${hours}:${minutes}`;
 }
 
-/**
- * Renders entries as tab-separated lines under a header, so the output both
- * reads in a terminal and pipes into other tools. The first column is the
- * entry's ID, which `--after-id` and `--before-id` take for reading on.
- * Agents and categories show by name, or by ID once they no longer exist.
- */
 export function formatAuditLog(
 	entries: AuditLogView[],
 	includeBody: boolean,
