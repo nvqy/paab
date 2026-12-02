@@ -2,7 +2,7 @@ import type { AuditBodyConfig } from "../audit";
 import { recordAuditEvent } from "../audit";
 import { newId } from "../db";
 import { recordBlockedQuestion, submitQuestion } from "../inbox";
-import { notifyAgentImmediately, type WebhookFetcher } from "../notify";
+import { queueWakeNow, type WebhookFetcher } from "../notify";
 import { checkQuestion } from "../policy";
 import type { UnixMillis } from "../types";
 
@@ -160,6 +160,34 @@ async function claimNote(
 		.bind(now, noteId, row.seen_at)
 		.run();
 	return taken.meta.changes > 0 ? "claimed" : "in_progress";
+}
+
+/**
+ * Queues the wake for a note at most once. The mark is set after the queue
+ * insert succeeds, so a failed insert throws, the note stays unfinished and
+ * Misskey's retry queues it again. A redelivery after the mark does nothing.
+ */
+async function wakeOnce(
+	db: D1Database,
+	noteId: string | null,
+	options: Parameters<typeof queueWakeNow>[1],
+): Promise<void> {
+	if (noteId !== null) {
+		const row = await db
+			.prepare("SELECT woken FROM misskey_seen_notes WHERE note_id = ?")
+			.bind(noteId)
+			.first<{ woken: number }>();
+		if (row !== null && row.woken === 1) {
+			return;
+		}
+	}
+	await queueWakeNow(db, options);
+	if (noteId !== null) {
+		await db
+			.prepare("UPDATE misskey_seen_notes SET woken = 1 WHERE note_id = ?")
+			.bind(noteId)
+			.run();
+	}
 }
 
 async function finishNote(db: D1Database, noteId: string): Promise<void> {
@@ -375,7 +403,7 @@ export async function handleMisskeyWebhook(
 						body,
 					});
 					if (stored.status === "pending") {
-						await notifyAgentImmediately(db, {
+						await wakeOnce(db, noteId, {
 							agentId: stored.to_agent_id,
 							now,
 							audit: options.audit,
@@ -408,7 +436,7 @@ export async function handleMisskeyWebhook(
 					messageId: submitted.questionId,
 					body,
 				});
-				await notifyAgentImmediately(db, {
+				await wakeOnce(db, noteId, {
 					agentId: decision.toAgentId,
 					now,
 					audit: options.audit,

@@ -682,45 +682,56 @@ export async function processDueWebhooks(
 
 /**
  * Enqueues an immediate wake and, when `waitUntil` is available, fires the
- * first HTTP attempt in the background without delaying or throwing to the
- * caller.
+ * first HTTP attempt in the background. A failure to enqueue throws, so a
+ * caller that must not lose the wake can keep its own work unfinished. The
+ * background attempt never throws.
+ */
+export async function queueWakeNow(
+	db: D1Database,
+	options: NotifyAgentImmediatelyOptions,
+): Promise<void> {
+	const record = await enqueueWakeRecord(db, {
+		agentId: options.agentId,
+		now: options.now,
+		delayMs: 0,
+	});
+	if (
+		record === null ||
+		options.waitUntil === undefined ||
+		record.attempts > 0 ||
+		record.nextAttemptAt > options.now ||
+		(record.leasedUntil !== null && record.leasedUntil > options.now)
+	) {
+		return;
+	}
+	options.waitUntil(
+		attemptWebhookDelivery(db, record.id, {
+			now: options.now,
+			audit: options.audit,
+			fetcher: options.fetcher,
+			allowInsecureLocalhost: options.allowInsecureLocalhost,
+		}).catch((error) => {
+			try {
+				console.error("immediate webhook delivery failed", {
+					agentId: options.agentId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			} catch {
+				// Ignore logging errors.
+			}
+		}),
+	);
+}
+
+/**
+ * Like `queueWakeNow` but best effort: it never throws to the caller.
  */
 export async function notifyAgentImmediately(
 	db: D1Database,
 	options: NotifyAgentImmediatelyOptions,
 ): Promise<void> {
 	try {
-		const record = await enqueueWakeRecord(db, {
-			agentId: options.agentId,
-			now: options.now,
-			delayMs: 0,
-		});
-		if (
-			record === null ||
-			options.waitUntil === undefined ||
-			record.attempts > 0 ||
-			record.nextAttemptAt > options.now ||
-			(record.leasedUntil !== null && record.leasedUntil > options.now)
-		) {
-			return;
-		}
-		options.waitUntil(
-			attemptWebhookDelivery(db, record.id, {
-				now: options.now,
-				audit: options.audit,
-				fetcher: options.fetcher,
-				allowInsecureLocalhost: options.allowInsecureLocalhost,
-			}).catch((error) => {
-				try {
-					console.error("immediate webhook delivery failed", {
-						agentId: options.agentId,
-						error: error instanceof Error ? error.message : String(error),
-					});
-				} catch {
-					// Ignore logging errors.
-				}
-			}),
-		);
+		await queueWakeNow(db, options);
 	} catch (error) {
 		try {
 			console.error("failed to enqueue immediate webhook wake", {

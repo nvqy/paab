@@ -43,6 +43,8 @@ export class MisskeyStream {
 	private lastError: string | null = null;
 	/** Generation of the catch-up in flight, if any. */
 	private catchingUp: number | null = null;
+	/** Generation with a connection attempt in flight, so attempts never overlap. */
+	private connecting: number | null = null;
 	/** Bumped whenever the stored binding is discarded or replaced. */
 	private generation = 0;
 
@@ -212,6 +214,10 @@ export class MisskeyStream {
 		// The binding can change while the upgrade is pending. A reply that
 		// comes back for an older generation must not become the current socket.
 		const generation = this.generation;
+		if (this.connecting === generation) {
+			return;
+		}
+		this.connecting = generation;
 		try {
 			const res = await fetch(`${bound.origin}/streaming`, {
 				redirect: "manual",
@@ -266,9 +272,16 @@ export class MisskeyStream {
 				// A failure of a stale attempt says nothing about the new binding.
 				return;
 			}
-			this.ws = null;
-			this.lastError = String(error);
+			// Only this attempt's own failure is recorded; a socket that is
+			// already running is left alone.
+			if (this.ws === null) {
+				this.lastError = String(error);
+			}
 			return;
+		} finally {
+			if (this.connecting === generation) {
+				this.connecting = null;
+			}
 		}
 		if (this.generation !== generation) {
 			return;

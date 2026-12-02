@@ -321,6 +321,69 @@ describe("duplicate delivery and configuration", () => {
 		expect(await count(wakes)).toBe(1);
 	});
 
+	async function addWebhook() {
+		await db
+			.prepare(
+				`INSERT INTO agent_webhooks (agent_id, url, auth_mode, secret, created_at, updated_at)
+				VALUES (?, 'https://hook.example/wake', 'bearer_header', 's3cret', ?, ?)`,
+			)
+			.bind(muse.id, T0, T0)
+			.run();
+	}
+	const wakeCount = async () =>
+		(
+			await db
+				.prepare("SELECT count(*) AS n FROM webhook_deliveries")
+				.first<{ n: number }>()
+		)?.n;
+
+	it("does not queue a second wake when a redelivery comes after the first wake was delivered", async () => {
+		await configure(muse.id);
+		await addWebhook();
+		const body = payload("@paabbot hi");
+		(body.body.note as Record<string, unknown>).id = "note-delivered";
+		expect(await (await post(body)).json()).toEqual({ outcome: "accepted" });
+		expect(await wakeCount()).toBe(1);
+		// The first wake went out, so a new one would not coalesce with it.
+		await db
+			.prepare("UPDATE webhook_deliveries SET status = 'delivered'")
+			.run();
+		// The redelivery arrives although the note was never marked done.
+		await db
+			.prepare(
+				"UPDATE misskey_seen_notes SET state = 'pending', seen_at = 0 WHERE note_id = 'note-delivered'",
+			)
+			.run();
+		expect(await (await post(body)).json()).toEqual({ outcome: "duplicate" });
+		expect(await questions()).toHaveLength(1);
+		expect(await wakeCount()).toBe(1);
+	});
+
+	it("keeps the note unfinished when the wake cannot be queued, then queues it on retry", async () => {
+		await configure(muse.id);
+		await addWebhook();
+		const body = payload("@paabbot hi");
+		(body.body.note as Record<string, unknown>).id = "note-queue-fails";
+		await db
+			.prepare(
+				"CREATE TRIGGER fail_wake BEFORE INSERT ON webhook_deliveries BEGIN SELECT RAISE(ABORT, 'queue down'); END",
+			)
+			.run();
+		await expect(post(body)).rejects.toThrow();
+		expect(await wakeCount()).toBe(0);
+		const note = await db
+			.prepare(
+				"SELECT state FROM misskey_seen_notes WHERE note_id = 'note-queue-fails'",
+			)
+			.first<{ state: string }>();
+		expect(note?.state ?? "released").not.toBe("done");
+
+		await db.prepare("DROP TRIGGER fail_wake").run();
+		expect(await (await post(body)).json()).toEqual({ outcome: "duplicate" });
+		expect(await questions()).toHaveLength(1);
+		expect(await wakeCount()).toBe(1);
+	});
+
 	it("asks for a retry while another delivery holds the claim, and takes over a stale one", async () => {
 		await configure(muse.id);
 		const body = payload("@paabbot hi");

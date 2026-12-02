@@ -315,4 +315,70 @@ describe("MisskeyStream", () => {
 		expect(inner.ws).toBeNull();
 		expect(inner.lastError).toBeNull();
 	});
+
+	it("runs only one connection attempt at a time for the same binding", async () => {
+		let release: () => void = () => undefined;
+		const gate = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const base = fetch as unknown as (
+			url: string,
+			init?: RequestInit,
+		) => Promise<Response>;
+		let upgrades = 0;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (url: string, init?: RequestInit) => {
+				if (url.endsWith("/streaming")) {
+					upgrades++;
+					await gate;
+					return { webSocket: null, status: 500 } as unknown as Response;
+				}
+				return base(url, init);
+			}),
+		);
+		await bind();
+		const inner = stream as unknown as {
+			ws: unknown;
+			lastError: unknown;
+			ensureConnected(): Promise<void>;
+		};
+		const first = inner.ensureConnected();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+		await inner.ensureConnected();
+		expect(upgrades).toBe(1);
+		release();
+		await first;
+		// The attempt is over, so the next one may start.
+		await inner.ensureConnected();
+		expect(upgrades).toBe(2);
+	});
+
+	it("does not clear a running socket when a late attempt fails", async () => {
+		const running = fakeSocket();
+		const base = fetch as unknown as (
+			url: string,
+			init?: RequestInit,
+		) => Promise<Response>;
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async (url: string, init?: RequestInit) => {
+				if (url.endsWith("/streaming")) {
+					// Another path connected while this attempt was pending.
+					(stream as unknown as { ws: unknown }).ws = running;
+					throw new Error("late failure");
+				}
+				return base(url, init);
+			}),
+		);
+		await bind();
+		const inner = stream as unknown as {
+			ws: unknown;
+			lastError: unknown;
+			ensureConnected(): Promise<void>;
+		};
+		await inner.ensureConnected();
+		expect(inner.ws).toBe(running);
+		expect(inner.lastError).toBeNull();
+	});
 });
