@@ -129,7 +129,7 @@ Meta Muse での運用は、フックの「シークレット・コネクタ資�
 
 現行 `main` の実装は次の前提を置いている。
 
-- **Webhook 側（`src/notify/`、`src/admin/webhooks.ts`、`migrations/0007_webhooks.sql`）**。`standard_webhooks`、`bearer_header`、`custom_header`、`paab_hmac` の 4 方式に加え、Misskey の DM で起こす `misskey_mention`（`migrations/0010_misskey_wake.sql`）を実装済みである。`misskey_mention` は実際の Misskey インスタンスとの接続を未確認である。Grok Bot の接続・実行条件（ゲート 3）と Cue の文脈共有（ゲート 4）は未確認のままであり、結果に応じて下の分岐表に従い運用切替や追加対応を判断する。
+- **Webhook 側（`src/notify/`、`src/admin/webhooks.ts`、`migrations/0007_webhooks.sql`）**。`standard_webhooks`、`bearer_header`、`custom_header`、`paab_hmac` の 4 方式に加え、Misskey のボットがホームタイムライン（`visibility: "home"`、DM ではない）でメンションして起こす `misskey_mention`（`migrations/0010_misskey_wake.sql`）を実装済みである。`misskey_mention` は実際の Misskey インスタンスとの接続を未確認である。Grok Bot の接続・実行条件（ゲート 3）と Cue の文脈共有（ゲート 4）は未確認のままであり、結果に応じて下の分岐表に従い運用切替や追加対応を判断する。
 - **未読件数窓口・ポーリング側（`src/unread/handler.ts`、`examples/poll-unread/`）**。`GET /unread` と汎用 POSIX シェルの 5 分間隔ポーリング見本（`examples/poll-unread/`）を実装済みである。Meta Muse 固有のフック用サンプルや設定手順はまだ同梱しておらず、ゲート 1・2 の結果確定後に #43 で追記するか cron 運用へ確定する。
 
 `main` を [導入手順](setup.md) どおりにデプロイした環境（`/health`、`/mcp`、`/unread`、および Webhook 配達）を使って、次の 4 ゲートを実機確認する。

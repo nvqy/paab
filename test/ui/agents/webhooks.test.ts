@@ -523,6 +523,85 @@ describe("/admin/agents webhook UI and admin operations", () => {
 		expect(bad.html).not.toContain(token);
 	});
 
+	it("reuses a stored misskey_mention token only for the same origin", async () => {
+		const agent = await seedAgent(db, { name: "misskey-origin" });
+		const session = await openSession(T0);
+		const token = "misskey-token-origin-001";
+		const path = `/admin/agents/${agent.id}/webhook`;
+		const storedUrl = async () =>
+			(
+				await db
+					.prepare(
+						"SELECT url, secret, misskey_handle FROM agent_webhooks WHERE agent_id = ?",
+					)
+					.bind(agent.id)
+					.first<{ url: string; secret: string; misskey_handle: string }>()
+			)?.url;
+		await adminPost(
+			session,
+			path,
+			{
+				url: "https://misskey.example",
+				auth_mode: "misskey_mention",
+				misskey_handle: "@alice",
+				secret: token,
+			},
+			T0 + 1,
+		);
+
+		// New origin with an empty secret field: refused, nothing changes.
+		const moved = await adminPost(
+			session,
+			path,
+			{
+				url: "https://other.example",
+				auth_mode: "misskey_mention",
+				misskey_handle: "@alice",
+				secret: "",
+			},
+			T0 + 2,
+		);
+		expect(moved.postStatus).toBe(303);
+		expect(moved.html).toContain('class="banner banner-error"');
+		expect(await storedUrl()).toBe("https://misskey.example");
+
+		// New origin with a fresh token: accepted.
+		await adminPost(
+			session,
+			path,
+			{
+				url: "https://other.example",
+				auth_mode: "misskey_mention",
+				misskey_handle: "@alice",
+				secret: "misskey-token-origin-002",
+			},
+			T0 + 3,
+		);
+		expect(await storedUrl()).toBe("https://other.example");
+
+		// Same origin, different handle, empty secret: the token is kept.
+		const same = await adminPost(
+			session,
+			path,
+			{
+				url: "https://other.example",
+				auth_mode: "misskey_mention",
+				misskey_handle: "@bob",
+				secret: "",
+			},
+			T0 + 4,
+		);
+		expect(same.html).not.toContain('class="banner banner-error"');
+		const row = await db
+			.prepare(
+				"SELECT secret, misskey_handle FROM agent_webhooks WHERE agent_id = ?",
+			)
+			.bind(agent.id)
+			.first<{ secret: string; misskey_handle: string }>();
+		expect(row?.secret).toBe("misskey-token-origin-002");
+		expect(row?.misskey_handle).toBe("@bob");
+	});
+
 	it("rejects invalid inputs (SSRF URL, bad header, bad whsec_) and enforces owner-only mutations", async () => {
 		const agent = await seedAgent(db, { name: "muse" });
 		const session = await openSession(T0);

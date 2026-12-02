@@ -238,6 +238,14 @@ export async function getAgentWebhookSummary(
 	);
 }
 
+function normalizedOrigin(url: string): string {
+	try {
+		return new URL(url).origin;
+	} catch {
+		return url;
+	}
+}
+
 /**
  * Creates or updates an agent's webhook configuration. Owner-only.
  * Records metadata only (never `secret`) in `change_log`.
@@ -318,8 +326,26 @@ export async function configureAgentWebhook(
 	} else {
 		const provided = input.secret ?? "";
 		if (provided.length === 0) {
-			if (existing !== null && existing.authMode === authMode) {
+			const sameOrigin =
+				existing !== null &&
+				normalizedOrigin(existing.url) === normalizedOrigin(urlCheck.url);
+			// A stored Misskey token is only reused for the origin it was saved
+			// for; otherwise it would be sent to whatever the new URL points at.
+			const reusable =
+				existing !== null &&
+				existing.authMode === authMode &&
+				(authMode !== "misskey_mention" || sameOrigin);
+			if (existing !== null && reusable) {
 				secret = existing.secret;
+			} else if (
+				existing !== null &&
+				existing.authMode === authMode &&
+				authMode === "misskey_mention"
+			) {
+				return fail(
+					"invalid_input",
+					"Misskey のインスタンスを変更するときは、ボットのアクセストークンを入力し直してください",
+				);
 			} else {
 				return fail(
 					"invalid_input",
