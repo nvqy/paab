@@ -488,6 +488,41 @@ describe("/admin/agents webhook UI and admin operations", () => {
 		expect(rulesPage.html).not.toContain(rotatedSecret);
 	});
 
+	it("configures misskey_dm from the form, shows the target user ID, and never re-displays the token", async () => {
+		const agent = await seedAgent(db, { name: "misskey-bot" });
+		const session = await openSession(T0);
+		const token = "misskey-token-ui-001";
+
+		const res = await adminPost(
+			session,
+			`/admin/agents/${agent.id}/webhook`,
+			{
+				url: "https://misskey.example",
+				auth_mode: "misskey_dm",
+				misskey_user_id: "9abcdefghi",
+				secret: token,
+			},
+			T0 + 1,
+		);
+		expect(res.status).toBe(200);
+		expect(res.html).toContain("misskey_dm");
+		expect(res.html).toContain("9abcdefghi");
+		expect(res.html).not.toContain(token);
+
+		const bad = await adminPost(
+			session,
+			`/admin/agents/${agent.id}/webhook`,
+			{
+				url: "https://misskey.example",
+				auth_mode: "misskey_dm",
+				misskey_user_id: "@alice",
+				secret: token,
+			},
+			T0 + 2,
+		);
+		expect(bad.html).not.toContain(token);
+	});
+
 	it("rejects invalid inputs (SSRF URL, bad header, bad whsec_) and enforces owner-only mutations", async () => {
 		const agent = await seedAgent(db, { name: "muse" });
 		const session = await openSession(T0);

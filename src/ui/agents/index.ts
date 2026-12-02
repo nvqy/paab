@@ -425,6 +425,7 @@ async function handleConfigureWebhook(
 	}
 	const authMode = rawAuthMode;
 	const headerName = ctx.form.get("header_name");
+	const misskeyUserId = ctx.form.get("misskey_user_id");
 	const secret = ctx.form.get("secret");
 
 	const result = await configureAgentWebhook(ctx.env.DB, {
@@ -432,6 +433,7 @@ async function handleConfigureWebhook(
 		url,
 		authMode,
 		headerName,
+		misskeyUserId,
 		secret,
 		actor: actorFrom(ctx),
 		now: ctx.now,

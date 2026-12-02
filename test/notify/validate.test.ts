@@ -4,6 +4,8 @@ import {
 	generatePaabWebhookSecret,
 	validateCustomHeaderName,
 	validateExternalSecret,
+	validateMisskeyInstanceUrl,
+	validateMisskeyUserId,
 	validateStandardWebhooksSecret,
 	validateWebhookUrl,
 } from "../../src/notify";
@@ -294,5 +296,45 @@ describe("webhook secrets validation and generation", () => {
 		expect(s1).toMatch(/^paab_whsec_[0-9a-f]{64}$/);
 		expect(s2).toMatch(/^paab_whsec_[0-9a-f]{64}$/);
 		expect(s1).not.toBe(s2);
+	});
+});
+
+describe("validateMisskeyInstanceUrl", () => {
+	it("accepts an origin-only public HTTPS URL and normalizes it", () => {
+		expect(validateMisskeyInstanceUrl("https://misskey.example")).toEqual({
+			ok: true,
+			url: "https://misskey.example",
+		});
+		expect(validateMisskeyInstanceUrl("https://misskey.example/")).toEqual({
+			ok: true,
+			url: "https://misskey.example",
+		});
+	});
+
+	it("rejects paths, queries, fragments, and SSRF targets", () => {
+		for (const raw of [
+			"https://misskey.example/api",
+			"https://misskey.example/?a=1",
+			"https://misskey.example/#x",
+			"https://127.0.0.1",
+			"http://misskey.example",
+		]) {
+			expect(validateMisskeyInstanceUrl(raw).ok, raw).toBe(false);
+		}
+	});
+});
+
+describe("validateMisskeyUserId", () => {
+	it("accepts 8-32 character alphanumeric IDs and trims whitespace", () => {
+		expect(validateMisskeyUserId(" 9abcdefghi ")).toEqual({
+			ok: true,
+			userId: "9abcdefghi",
+		});
+	});
+
+	it("rejects handles, short IDs, and symbols", () => {
+		for (const raw of ["", "@alice", "abc", "a".repeat(33), "9abc defghi"]) {
+			expect(validateMisskeyUserId(raw).ok, raw).toBe(false);
+		}
 	});
 });

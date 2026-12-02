@@ -422,6 +422,58 @@ export function validateCustomHeaderName(
 	return { ok: true, headerName };
 }
 
+export type MisskeyUserIdValidation =
+	| { ok: true; userId: string }
+	| { ok: false; message: string };
+
+const MISSKEY_USER_ID_PATTERN = /^[0-9a-z]{8,32}$/i;
+
+/**
+ * Validates the Misskey user ID (not the @handle) that receives the wake DM.
+ * Misskey IDs are 8-32 alphanumeric characters (aid, aidx, meid, ulid, etc.).
+ */
+export function validateMisskeyUserId(raw: string): MisskeyUserIdValidation {
+	if (typeof raw !== "string") {
+		return {
+			ok: false,
+			message: "MisskeyのユーザーIDは文字列で指定してください",
+		};
+	}
+	const userId = raw.trim();
+	if (!MISSKEY_USER_ID_PATTERN.test(userId)) {
+		return {
+			ok: false,
+			message:
+				"MisskeyのユーザーIDは英数字8〜32文字で指定してください（@ユーザー名ではなくID）",
+		};
+	}
+	return { ok: true, userId };
+}
+
+/**
+ * Validates the Misskey instance URL for `misskey_dm`: the SSRF checks of
+ * `validateWebhookUrl`, plus an origin-only URL (no path, query or fragment)
+ * because delivery always posts to `/api/notes/create` on that origin.
+ */
+export function validateMisskeyInstanceUrl(
+	raw: string,
+	options: ValidateWebhookUrlOptions = {},
+): WebhookUrlValidation {
+	const base = validateWebhookUrl(raw, options);
+	if (!base.ok) {
+		return base;
+	}
+	const parsed = new URL(base.url);
+	if (parsed.pathname !== "/" || parsed.search !== "" || parsed.hash !== "") {
+		return {
+			ok: false,
+			message:
+				"MisskeyのインスタンスURLはパスなしで指定してください（例: https://misskey.example）",
+		};
+	}
+	return { ok: true, url: parsed.origin };
+}
+
 /**
  * Decodes a Standard Webhooks `whsec_<base64>` secret into raw key bytes.
  * Returns `null` if the prefix, Base64 syntax, or decoded length (< 16 bytes)
