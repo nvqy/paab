@@ -241,6 +241,46 @@ describe("duplicate delivery and configuration", () => {
 		expect(await (await post(body)).json()).toEqual({ outcome: "duplicate" });
 	});
 
+	it("does not store a second question when the failure comes after the question was stored", async () => {
+		await configure(muse.id);
+		const body = payload("@paabbot hi");
+		(body.body.note as Record<string, unknown>).id = "note-after-insert";
+		const flaky = new Proxy(db, {
+			get(target, key) {
+				if (key === "prepare") {
+					return (sql: string) => {
+						if (sql.includes("SET state = 'done'")) {
+							throw new Error("d1 unavailable");
+						}
+						return target.prepare(sql);
+					};
+				}
+				const value = Reflect.get(target, key);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}) as D1Database;
+		await expect(
+			handleMisskeyWebhook(
+				new Request(`https://paab.test${MISSKEY_WEBHOOK_PATH}`, {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						"X-Misskey-Hook-Secret": SECRET,
+					},
+					body: JSON.stringify(body),
+				}),
+				flaky,
+				T0,
+				{ audit: AUDIT_BODY_RECORDING_DISABLED },
+			),
+		).rejects.toThrow("d1 unavailable");
+		expect(await questions()).toHaveLength(1);
+		// Misskey's retry finishes the note without storing the question again.
+		expect(await (await post(body)).json()).toEqual({ outcome: "duplicate" });
+		expect(await questions()).toHaveLength(1);
+		expect(await (await post(body)).json()).toEqual({ outcome: "duplicate" });
+	});
+
 	it("asks for a retry while another delivery holds the claim, and takes over a stale one", async () => {
 		await configure(muse.id);
 		const body = payload("@paabbot hi");

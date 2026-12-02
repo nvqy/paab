@@ -5,6 +5,8 @@ import { BRIDGE_REJECTION_DELAY_MS, QUESTION_TTL_MS } from "./constants";
 import { rejectionFor } from "./rejection";
 
 export interface SubmitQuestionInput {
+	/** Caller-supplied question ID, so a retried intake cannot store a second copy. */
+	questionId?: string;
 	fromAgentId: string;
 	toAgentId: string;
 	categoryId: string;
@@ -28,7 +30,7 @@ export async function submitQuestion(
 	db: D1Database,
 	input: SubmitQuestionInput,
 ): Promise<SubmitQuestionResult> {
-	const questionId = newId();
+	const questionId = input.questionId ?? newId();
 	const expiresAt = input.now + QUESTION_TTL_MS;
 	const dayStart = utcDayStart(input.now);
 	const dayEnd = dayStart + UTC_DAY_MS;

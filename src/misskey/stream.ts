@@ -41,7 +41,10 @@ export class MisskeyStream {
 	private connectedAt: string | null = null;
 	private lastEventAt: string | null = null;
 	private lastError: string | null = null;
-	private catchingUp = false;
+	/** Generation of the catch-up in flight, if any. */
+	private catchingUp: number | null = null;
+	/** Bumped whenever the stored binding is discarded or replaced. */
+	private generation = 0;
 
 	constructor(
 		private readonly state: DurableObjectState,
@@ -54,6 +57,7 @@ export class MisskeyStream {
 			return this.setup(request);
 		}
 		if (url.pathname === "/stream/clear" && request.method === "POST") {
+			this.generation++;
 			this.closeSocket();
 			await this.state.storage.deleteAll();
 			return Response.json(await this.status());
@@ -107,6 +111,7 @@ export class MisskeyStream {
 			return new Response("token is not the configured bot", { status: 403 });
 		}
 		// Start clean: nothing from a previous token, origin or bot survives.
+		this.generation++;
 		this.closeSocket();
 		await this.state.storage.deleteAll();
 		await this.state.storage.put({
@@ -153,6 +158,7 @@ export class MisskeyStream {
 			origin !== config.instanceOrigin ||
 			bot !== config.botUsername
 		) {
+			this.generation++;
 			this.closeSocket();
 			await this.state.storage.deleteAll();
 			this.lastError = "設定が変わったためストリーミングを停止しました";
@@ -260,13 +266,17 @@ export class MisskeyStream {
 	 * note that already arrived live is harmless because intake drops duplicates.
 	 */
 	private async catchUp(): Promise<void> {
-		if (this.catchingUp) {
+		if (this.catchingUp === this.generation) {
 			return;
 		}
-		this.catchingUp = true;
+		this.catchingUp = this.generation;
+		// A reply that arrives after the binding changed belongs to the old
+		// configuration; it must not touch the cursor of the new one.
+		const generation = this.generation;
+		const current = () => this.generation === generation;
 		try {
 			const bound = await this.binding();
-			if (bound === null) {
+			if (bound === null || !current()) {
 				return;
 			}
 			let cursor = await this.state.storage.get<string>("lastId");
@@ -278,6 +288,9 @@ export class MisskeyStream {
 					bound.token,
 					{ limit: 1, markAsRead: false },
 				)) as StreamNotification[];
+				if (!current()) {
+					return;
+				}
 				await this.state.storage.put("lastId", latest[0]?.id ?? "0");
 				return;
 			}
@@ -293,14 +306,14 @@ export class MisskeyStream {
 						markAsRead: false,
 					},
 				)) as StreamNotification[];
-				if (missed.length === 0) {
+				if (!current() || missed.length === 0) {
 					return;
 				}
 				const ordered = [...missed].sort((a, b) =>
 					(a.id ?? "") < (b.id ?? "") ? -1 : 1,
 				);
 				for (const n of ordered) {
-					if (!(await this.handle(n, bound))) {
+					if (!(await this.handle(n, bound)) || !current()) {
 						// Not taken in (or the configuration changed): retry from here.
 						return;
 					}
@@ -314,7 +327,10 @@ export class MisskeyStream {
 				}
 			}
 		} finally {
-			this.catchingUp = false;
+			// A catch-up from an older binding must not release the current one's flag.
+			if (this.catchingUp === generation) {
+				this.catchingUp = null;
+			}
 		}
 	}
 

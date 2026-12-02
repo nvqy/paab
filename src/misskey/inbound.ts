@@ -178,6 +178,24 @@ async function releaseNote(db: D1Database, noteId: string): Promise<void> {
 		.run();
 }
 
+/**
+ * A question ID derived from the Misskey note ID. Reprocessing the same note
+ * (a webhook retry after a failure that came after the question was stored)
+ * therefore hits the same row instead of storing a second question.
+ */
+async function questionIdForNote(noteId: string): Promise<string> {
+	const digest = new Uint8Array(
+		await crypto.subtle.digest(
+			"SHA-256",
+			new TextEncoder().encode(`paab-misskey-note:${noteId}`),
+		),
+	);
+	const hex = Array.from(digest.slice(0, 16), (b) =>
+		b.toString(16).padStart(2, "0"),
+	).join("");
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
 function json(status: number, outcome: string): Response {
 	return Response.json({ outcome }, { status });
 }
@@ -285,6 +303,20 @@ export async function handleMisskeyWebhook(
 			.run();
 	}
 	try {
+		const questionId =
+			noteId === null ? newId() : await questionIdForNote(noteId);
+		if (noteId !== null) {
+			const stored = await db
+				.prepare("SELECT 1 AS found FROM messages WHERE id = ?")
+				.bind(questionId)
+				.first<{ found: number }>();
+			if (stored !== null) {
+				// An earlier delivery already stored this note's question but
+				// failed before marking the note done. Finish it, do not repeat it.
+				await finishNote(db, noteId);
+				return json(200, "duplicate");
+			}
+		}
 		const handle =
 			typeof user.host === "string" && user.host.length > 0
 				? `@${user.username}@${user.host}`
@@ -304,6 +336,7 @@ export async function handleMisskeyWebhook(
 		});
 		if (decision.allowed) {
 			const submitted = await submitQuestion(db, {
+				questionId,
 				fromAgentId: config.senderAgentId,
 				toAgentId: decision.toAgentId,
 				categoryId: decision.categoryId,
@@ -344,7 +377,6 @@ export async function handleMisskeyWebhook(
 			}
 			return json(200, "limit");
 		}
-		const questionId = newId();
 		await recordBlockedQuestion(db, {
 			questionId,
 			fromAgentId: config.senderAgentId,

@@ -51,6 +51,8 @@ let muse: Agent;
 let category: Category;
 let fetchCalls: { url: string; auth: string | null }[];
 let notifications: { id: string; type: string; note: unknown }[];
+/** When set, notification requests to the old origin wait for this promise. */
+let hold: Promise<void> | null;
 
 function note(id: string, text = "@paabbot hi") {
 	return {
@@ -97,6 +99,7 @@ beforeEach(async () => {
 	storage = new FakeStorage();
 	fetchCalls = [];
 	notifications = [];
+	hold = null;
 	vi.stubGlobal(
 		"fetch",
 		vi.fn(async (url: string, init?: RequestInit) => {
@@ -107,6 +110,9 @@ beforeEach(async () => {
 				return Response.json({ username: "paabbot", host: null });
 			}
 			if (url.endsWith("/api/i/notifications")) {
+				if (hold !== null && url.startsWith(ORIGIN)) {
+					await hold;
+				}
 				if (body.sinceId === undefined) {
 					return Response.json(notifications.slice(-1));
 				}
@@ -209,5 +215,41 @@ describe("MisskeyStream", () => {
 		).handle(note("001"), { token: "tok", origin: ORIGIN, bot: "paabbot" });
 		expect(handled).toBe(false);
 		expect(await questionCount()).toBe(0);
+	});
+
+	it("ignores a catch-up reply that arrives after the binding was replaced", async () => {
+		await bind();
+		// No cursor yet: the first catch-up only reads the newest notification.
+		notifications.push(note("001"), note("002"));
+		let release: () => void = () => undefined;
+		hold = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		// The old origin's first page is still in flight.
+		const inflight = catchUp();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+
+		await stream.fetch(
+			new Request("https://stream.internal/stream/clear", { method: "POST" }),
+		);
+		await configure("https://new.example");
+		const setup = await stream.fetch(
+			new Request("https://stream.internal/stream/setup", {
+				method: "POST",
+				body: JSON.stringify({ token: "new-token" }),
+			}),
+		);
+		expect(setup.status).toBe(200);
+		expect(storage.data.get("origin")).toBe("https://new.example");
+
+		release();
+		await inflight;
+		// Nothing from the old origin reached the new binding or the intake.
+		expect(storage.data.has("lastId")).toBe(false);
+		expect(await questionCount()).toBe(0);
+		// The new binding can still start its own cursor.
+		hold = null;
+		await catchUp();
+		expect(storage.data.get("lastId")).toBe("n-002");
 	});
 });
