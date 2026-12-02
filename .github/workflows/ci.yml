@@ -34,3 +34,4 @@ jobs:
       - run: npm run test:examples
       - run: npm run -s cli:build
       - run: node .wrangler/tmp/paab-cli.mjs --help
+      - run: node --test test/scripts/token.e2e.mjs
