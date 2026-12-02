@@ -12,9 +12,9 @@ import {
 	isWellFormedToken,
 	parseBearerToken,
 	purgeRevokedTokens,
+	REVOKED_TOKEN_RETENTION_MS,
 	recordAuthFailureAudit,
 	resetAuthFailureAuditLimiter,
-	REVOKED_TOKEN_RETENTION_MS,
 	shouldAuditAuthFailure,
 	TOKEN_PREFIX,
 } from "../../src/auth";
