@@ -2,7 +2,9 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
 	AUDIT_BODY_RECORDING_DISABLED,
 	type AuditBodyConfig,
+	DEFAULT_AUDIT_LOG_RETENTION_DAYS,
 	purgeExpiredAuditBodies,
+	purgeExpiredAuditLogs,
 	recordAuditEvent,
 } from "../../src/audit";
 import { createTestDb } from "../helpers/db";
@@ -110,5 +112,50 @@ describe("purgeExpiredAuditBodies", () => {
 			1,
 		);
 		expect(await bodies()).toEqual({ "blocked-1": null });
+	});
+});
+
+describe("purgeExpiredAuditLogs", () => {
+	async function messageIds(): Promise<string[]> {
+		const { results } = await db
+			.prepare("SELECT message_id FROM audit_log ORDER BY id")
+			.all<{ message_id: string }>();
+		return results.map((row) => row.message_id);
+	}
+
+	it("deletes rows at the default 365-day boundary and keeps newer rows", async () => {
+		expect(DEFAULT_AUDIT_LOG_RETENTION_DAYS).toBe(365);
+		await record(T0, "old");
+		await record(T0 + 1, "newer");
+
+		const justBefore = T0 + 365 * DAY_MS - 1;
+		expect(await purgeExpiredAuditLogs(db, justBefore)).toBe(0);
+		expect(await messageIds()).toEqual(["old", "newer"]);
+
+		const atCutoff = T0 + 365 * DAY_MS;
+		expect(await purgeExpiredAuditLogs(db, atCutoff)).toBe(1);
+		expect(await messageIds()).toEqual(["newer"]);
+
+		// Idempotent on repeat run.
+		expect(await purgeExpiredAuditLogs(db, atCutoff)).toBe(0);
+	});
+
+	it("respects a custom positive retention period", async () => {
+		await record(T0, "old");
+		await record(T0 + DAY_MS, "keep");
+
+		expect(await purgeExpiredAuditLogs(db, T0 + 90 * DAY_MS - 1, 90)).toBe(0);
+		expect(await purgeExpiredAuditLogs(db, T0 + 90 * DAY_MS, 90)).toBe(1);
+		expect(await messageIds()).toEqual(["keep"]);
+	});
+
+	it("retains rows indefinitely when retentionDays is 0 or invalid", async () => {
+		await record(T0, "ancient");
+		const tenYearsLater = T0 + 3650 * DAY_MS;
+
+		for (const days of [0, -1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER]) {
+			expect(await purgeExpiredAuditLogs(db, tenYearsLater, days)).toBe(0);
+		}
+		expect(await messageIds()).toEqual(["ancient"]);
 	});
 });

@@ -14,7 +14,9 @@ export {
 export {
 	BODY_RETENTION_MS,
 	BRIDGE_REJECTION_DELAY_MS,
+	MESSAGE_RETENTION_MS,
 	QUESTION_TTL_MS,
+	UNFETCHED_REPLY_TTL_MS,
 } from "./constants";
 export {
 	countUnread,
@@ -38,5 +40,6 @@ export {
 export {
 	type ExpiredQuestion,
 	type InboxMaintenanceResult,
+	purgeOldMessages,
 	runInboxMaintenance,
 } from "./maintenance";
