@@ -113,6 +113,8 @@ paab（Personal SI Agent Bridge）は、同一人物が使う複数のパーソ�
 
 ブリッジが拒否した質問の拒否メッセージは、応答時刻や未読件数の変化から拒否元を見分けられないように、受付から60秒経過するまで質問側の受信箱（`check_inbox`）、未読件数（ツール応答末尾の `unread_messages` および `GET /unread`）、遅延Webhook通知のいずれからも見えないようにする。60秒後に他の拒否と同一の形式で受け取れるようになる。
 
+例外として、1日の質問数上限を超えた `ask` の2件目以降は、定型応答ではなく質問IDなしの上限到達エラーを返す（3.6 節）。返信が届かない質問IDを渡さないためである。このエラーは宛先の有無や許可ルールによって変わらない。
+
 ### 3.5 本人確認（確定）
 
 - エージェントごとに別々の秘密トークンを発行し、ブリッジはトークンから送信元を決める。
@@ -124,6 +126,8 @@ paab（Personal SI Agent Bridge）は、同一人物が使う複数のパーソ�
 ### 3.6 暴走の防止（確定）
 
 - エージェントごとに1日あたりの質問数上限を設ける。
+- 1日の質問数上限は、宛先やカテゴリに関する拒否理由より優先する（許可外の宛先やカテゴリを指定した `ask` も対象）。上限を超えた `ask` のうち、エージェントごとに UTC 1日あたり初回の1件だけは、他のブリッジ拒否と同じく `blocked` 質問・`rejection`・監査ログの `question_blocked`（理由 `daily_limit_exceeded`）・遅延 Webhook 通知を作り、`ask` の定型応答と質問IDを返す。2件目以降は D1 へ書き込まず、質問IDなしの上限到達エラーを返す（3.4 節）。初回かどうかは、その日の `daily_limit_exceeded` の監査ログの有無で判定する。
+- 認証窓口（`/mcp`、`/mcp/admin`、`GET /unread`）では、`Authorization: Bearer` ヘッダーの欠落・スキーム不一致・形式不正（`paab_` と43文字の Base64URL に一致しないもの）を D1 への読み書きなしで HTTP `401` として拒否し、監査ログへ記録しない。形式を満たすトークンの失敗は `auth_failed`、認証済みの停止中エージェントの拒否は `agent_suspended_rejected` として記録し、いずれも Worker の isolate ごとに窓口と理由別の固定窓（1分あたり10件）で書き込みを間引く。前段保護として Cloudflare のレート制限ルールの併用を推奨する（[導入手順](setup.md)）。
 - 未回答の質問は7日で期限切れにする。
 
 ## 4. 保存
@@ -140,6 +144,7 @@ paab（Personal SI Agent Bridge）は、同一人物が使う複数のパーソ�
 | 失効トークン行の削除 | 失効（`revoked_at`）から30日後に削除する（発行・失効の履歴は `change_log` に残る） | 確定 |
 | Webhook 配達行の削除 | 配達完了（`delivered`）または断念（`abandoned`）になった行を最終更新から30日後に削除する（`pending` は対象外） | 確定 |
 | ルール変更の記録 | 誰が、いつ、何を、誰の承認で変えたかを残す | 確定 |
+| 書き込み量の上限対策 | 認証ヘッダー欠落・形式不正は `audit_log` へ記録せず、形式を満たす認証失敗は isolate ごとに窓口・理由別で1分あたり10件までに間引く。1日の質問数上限を超えた `ask` は、エージェントごとに UTC 1日あたり初回1件だけ通常の拒否（`messages` の `blocked` 質問・`rejection` と `daily_limit_exceeded` の監査ログ）を作り、2件目以降は D1 へ書かずに質問IDなしのエラーを返す | 確定 |
 | 追加の暗号化 | しない（D1の保存時暗号化のみ） | 確定 |
 
 ### 4.1 監査ログの記録対象（確定）
@@ -158,7 +163,7 @@ paab（Personal SI Agent Bridge）は、同一人物が使う複数のパーソ�
 | `question_expired` | `expired` | — | なし |
 | `reply_delivered` | `ok` | — | なし（質問側が `check_inbox` で回答または拒否を受け取った記録。再取得モードでは記録しない） |
 | `answer_failed` | `denied` | `question_not_found`、`not_recipient`、`question_already_replied`、`question_expired` | なし（D1 書き込み増幅を抑えるため、1 isolate・1 エージェントあたり 1 分間 20 件まで記録する） |
-| `auth_failed` | `denied` | `token_missing`、`token_unknown`、`token_revoked`、`not_admin_bot` | なし |
+| `auth_failed` | `denied` | `token_unknown`（用途違いを含む）、`token_revoked`、`not_admin_bot` | なし |
 | `agent_suspended_rejected` | `denied` | `sender_suspended` | なし（`/mcp`、`/mcp/admin`、`GET /unread` でトークン認証に成功したが `suspended` で HTTP 403 とした記録） |
 | `admin_tool_called` | `ok` | — | なし |
 | `admin_tool_denied` | `denied` | `permission_denied` | なし |
@@ -172,6 +177,7 @@ paab（Personal SI Agent Bridge）は、同一人物が使う複数のパーソ�
 
 **記録しない出来事**
 
+- **認証ヘッダーの欠落・スキーム不一致・トークンの形式不正**と、**書き込み上限を超えた認証拒否・質問**（3.6 節）。
 - **入力検証でその場エラーになる呼び出し**: `ask` の空文字・長さ上限超過、`answer` の本文欠落・長さ上限超過・`decline` 時の本文指定、`submit_description` の形式違反。ルール照合や D1 書き込みに進む前の引数エラーであり、不正入力ループによる D1 書き込みの増加を防ぐため記録しない。
 - **`list_agents` および正常な `GET /unread`**: すでに許可された相手の一覧や未読件数だけを読む参照操作であり、情報開示や違反の兆候にならないため記録しない。
 - **管理操作の変更履歴**: エージェントの停止・再開、トークンの発行・失効、ルールやカテゴリの変更などは `audit_log` ではなく `change_log` に記録する。

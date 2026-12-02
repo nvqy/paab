@@ -4,6 +4,8 @@ import {
 	AUDIT_WRITE_CHUNK,
 	type AuditBodyConfig,
 	type AuditEvent,
+	claimDailyLimitBlockedAudit,
+	hasDailyLimitBlockedAudit,
 	queryAuditLog,
 	recordAuditEvent,
 	recordAuditEvents,
@@ -11,7 +13,7 @@ import {
 import type { AuditLogRow } from "../../src/db";
 import { AUDIT_EVENT_TYPES } from "../../src/types";
 import { createTestDb } from "../helpers/db";
-import { T0 } from "../helpers/fixtures";
+import { DAY_MS, T0 } from "../helpers/fixtures";
 
 const RECORDING: AuditBodyConfig = {
 	recordBodies: true,
@@ -481,5 +483,136 @@ describe("recordAuditEvent", () => {
 			expect(await storedRows()).toEqual([]);
 			expect(error).toHaveBeenCalledTimes(1);
 		});
+	});
+});
+
+describe("hasDailyLimitBlockedAudit", () => {
+	const limitEvent = (
+		fromAgentId: string,
+		occurredAt: number,
+		reasonCode:
+			| "daily_limit_exceeded"
+			| "no_allow_rule" = "daily_limit_exceeded",
+	): AuditEvent => ({
+		eventType: "question_blocked",
+		occurredAt,
+		fromAgentId,
+		toAgentId: "agent-b",
+		categoryId: "category-schedule",
+		reasonCode,
+		messageId: `q-${fromAgentId}-${occurredAt}`,
+	});
+
+	it("finds only the agent's daily_limit_exceeded row within the given UTC day", async () => {
+		expect(
+			await hasDailyLimitBlockedAudit(db, "agent-a", T0, T0 + DAY_MS),
+		).toBe(false);
+
+		await recordAuditEvent(
+			db,
+			RECORDING,
+			limitEvent("agent-a", T0, "no_allow_rule"),
+		);
+		await recordAuditEvent(db, RECORDING, limitEvent("agent-b", T0 + 1));
+		await recordAuditEvent(db, RECORDING, limitEvent("agent-a", T0 - 1));
+		expect(
+			await hasDailyLimitBlockedAudit(db, "agent-a", T0, T0 + DAY_MS),
+		).toBe(false);
+
+		await recordAuditEvent(db, RECORDING, limitEvent("agent-a", T0 + 2));
+		expect(
+			await hasDailyLimitBlockedAudit(db, "agent-a", T0, T0 + DAY_MS),
+		).toBe(true);
+		expect(
+			await hasDailyLimitBlockedAudit(
+				db,
+				"agent-a",
+				T0 + DAY_MS,
+				T0 + 2 * DAY_MS,
+			),
+		).toBe(false);
+	});
+
+	it("only reads", async () => {
+		const prepare = vi.spyOn(db, "prepare");
+		await hasDailyLimitBlockedAudit(db, "agent-a", T0, T0 + DAY_MS);
+		expect(prepare.mock.calls.every(([sql]) => /^\s*SELECT/i.test(sql))).toBe(
+			true,
+		);
+	});
+
+	it("rejects when D1 fails, rather than reporting no row", async () => {
+		const failingDb = {
+			prepare() {
+				throw new Error("D1 is down");
+			},
+		} as unknown as D1Database;
+
+		await expect(
+			hasDailyLimitBlockedAudit(failingDb, "agent-a", T0, T0 + DAY_MS),
+		).rejects.toThrow("D1 is down");
+	});
+});
+
+describe("claimDailyLimitBlockedAudit", () => {
+	it("claims at most one daily_limit_exceeded row per agent per UTC day under concurrency", async () => {
+		const results = await Promise.all(
+			Array.from({ length: 5 }, (_, i) =>
+				claimDailyLimitBlockedAudit(
+					db,
+					RECORDING,
+					{
+						occurredAt: T0 + i,
+						fromAgentId: "agent-a",
+						toAgentId: "agent-b",
+						categoryId: "category-schedule",
+						messageId: `q-${i}`,
+					},
+					T0,
+					T0 + DAY_MS,
+				),
+			),
+		);
+		expect(results.filter(Boolean)).toHaveLength(1);
+		expect(results.filter((claimed) => !claimed)).toHaveLength(4);
+
+		// Repeat call after the claim only runs the read-only SELECT.
+		const prepare = vi.spyOn(db, "prepare");
+		expect(
+			await claimDailyLimitBlockedAudit(
+				db,
+				RECORDING,
+				{
+					occurredAt: T0 + 100,
+					fromAgentId: "agent-a",
+					toAgentId: "agent-b",
+					categoryId: "category-schedule",
+					messageId: "q-later",
+				},
+				T0,
+				T0 + DAY_MS,
+			),
+		).toBe(false);
+		expect(prepare.mock.calls.every(([sql]) => /^\s*SELECT/i.test(sql))).toBe(
+			true,
+		);
+
+		// Next UTC day can claim again.
+		expect(
+			await claimDailyLimitBlockedAudit(
+				db,
+				RECORDING,
+				{
+					occurredAt: T0 + DAY_MS,
+					fromAgentId: "agent-a",
+					toAgentId: "agent-b",
+					categoryId: "category-schedule",
+					messageId: "q-day2",
+				},
+				T0 + DAY_MS,
+				T0 + 2 * DAY_MS,
+			),
+		).toBe(true);
+		expect(await storedRows()).toHaveLength(2);
 	});
 });
