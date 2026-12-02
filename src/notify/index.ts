@@ -10,6 +10,7 @@ export {
 	type ProcessDueWebhooksResult,
 	processDueWebhooks,
 	purgeFinishedWebhookDeliveries,
+	queueWakeNow,
 	type ScheduleDelayedWakeOptions,
 	sanitizeWebhookError,
 	scheduleDelayedWake,

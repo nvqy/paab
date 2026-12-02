@@ -17,6 +17,7 @@ import {
 } from "./flash";
 import { html } from "./html";
 import { ADMIN_NAV_TABS, adminPageResponse, type FlashMessage } from "./layout";
+import { misskeyRoutes } from "./misskey";
 import { proposalRoutes } from "./proposals";
 import { ruleRoutes } from "./rules";
 
@@ -97,6 +98,7 @@ export const DEFAULT_ADMIN_ROUTES: readonly AdminRoute[] = [
 	...auditRoutes(),
 	...proposalRoutes(),
 	...descriptionRoutes(),
+	...misskeyRoutes(),
 	...adminBotRoutes(),
 ];
 

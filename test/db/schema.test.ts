@@ -156,6 +156,8 @@ describe("test database helper", () => {
 			"categories",
 			"change_log",
 			"messages",
+			"misskey_inbound",
+			"misskey_seen_notes",
 			"pending_descriptions",
 			"proposals",
 			"tokens",
@@ -751,6 +753,8 @@ describe("migrations", () => {
 
 	it("preserves all existing tables when migrating a populated database from 0002 to 0003 and enforces change_log constraints", async () => {
 		await db.batch([
+			db.prepare("DROP TABLE IF EXISTS misskey_seen_notes"),
+			db.prepare("DROP TABLE IF EXISTS misskey_inbound"),
 			db.prepare("DROP TABLE IF EXISTS webhook_deliveries"),
 			db.prepare("DROP TABLE IF EXISTS agent_webhooks"),
 			db.prepare("DROP TABLE IF EXISTS pending_descriptions"),
@@ -908,6 +912,8 @@ describe("migrations", () => {
 
 	it("preserves all existing tables when migrating a populated database from 0003 to 0004 and enforces admin_bot_config constraints", async () => {
 		await db.batch([
+			db.prepare("DROP TABLE IF EXISTS misskey_seen_notes"),
+			db.prepare("DROP TABLE IF EXISTS misskey_inbound"),
 			db.prepare("DROP TABLE IF EXISTS webhook_deliveries"),
 			db.prepare("DROP TABLE IF EXISTS agent_webhooks"),
 			db.prepare("DROP TABLE IF EXISTS pending_descriptions"),
@@ -1082,6 +1088,8 @@ describe("migrations", () => {
 
 	it("preserves all existing tables when migrating a populated database from 0004 to 0005 and enforces proposals constraints", async () => {
 		await db.batch([
+			db.prepare("DROP TABLE IF EXISTS misskey_seen_notes"),
+			db.prepare("DROP TABLE IF EXISTS misskey_inbound"),
 			db.prepare("DROP TABLE IF EXISTS webhook_deliveries"),
 			db.prepare("DROP TABLE IF EXISTS agent_webhooks"),
 			db.prepare("DROP TABLE IF EXISTS pending_descriptions"),
@@ -1230,6 +1238,8 @@ describe("migrations", () => {
 
 	it("preserves all existing tables when migrating a populated database from 0005 to 0006 and enforces pending_descriptions constraints", async () => {
 		await db.batch([
+			db.prepare("DROP TABLE IF EXISTS misskey_seen_notes"),
+			db.prepare("DROP TABLE IF EXISTS misskey_inbound"),
 			db.prepare("DROP TABLE IF EXISTS webhook_deliveries"),
 			db.prepare("DROP TABLE IF EXISTS agent_webhooks"),
 			db.prepare("DROP TABLE IF EXISTS pending_descriptions"),
@@ -1626,6 +1636,8 @@ describe("migration 0002 on populated data", () => {
 			"change_log",
 			"audit_log",
 			"messages",
+			"misskey_inbound",
+			"misskey_seen_notes",
 			"allow_rules",
 			"tokens",
 			"categories",
@@ -2005,6 +2017,8 @@ describe("agent_webhooks and webhook_deliveries (migration 0007)", () => {
 
 	it("preserves populated data when upgrading from migration 0006 through 0008", async () => {
 		await db.batch([
+			db.prepare("DROP TABLE IF EXISTS misskey_seen_notes"),
+			db.prepare("DROP TABLE IF EXISTS misskey_inbound"),
 			db.prepare("DROP TABLE IF EXISTS webhook_deliveries"),
 			db.prepare("DROP TABLE IF EXISTS agent_webhooks"),
 			db.prepare("DROP TABLE IF EXISTS pending_descriptions"),
@@ -2140,6 +2154,8 @@ describe("partial body-retention indexes (migration 0008)", () => {
 describe("message available_at column (migration 0009)", () => {
 	it("preserves existing messages with NULL available_at and enforces STRICT integer type when upgrading from 0008 to 0009", async () => {
 		await db.batch([
+			db.prepare("DROP TABLE IF EXISTS misskey_seen_notes"),
+			db.prepare("DROP TABLE IF EXISTS misskey_inbound"),
 			db.prepare("DROP TABLE IF EXISTS webhook_deliveries"),
 			db.prepare("DROP TABLE IF EXISTS agent_webhooks"),
 			db.prepare("DROP TABLE IF EXISTS pending_descriptions"),

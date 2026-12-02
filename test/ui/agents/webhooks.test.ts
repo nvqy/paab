@@ -602,6 +602,39 @@ describe("/admin/agents webhook UI and admin operations", () => {
 		expect(row?.misskey_handle).toBe("@bob");
 	});
 
+	it("saves the Misskey intake settings from /admin/misskey without echoing the secret", async () => {
+		await seedAgent(db, { name: "misskey-sender" });
+		await seedAgent(db, { name: "muse" });
+		await db
+			.prepare("INSERT INTO categories (id, name) VALUES ('c1', 'misskey')")
+			.run();
+		const session = await openSession(T0);
+		const secret = "hook-secret-ui-001";
+
+		const page = await adminGet(session, "/admin/misskey", T0 + 1);
+		expect(page.status).toBe(200);
+		expect(page.html).toContain("/misskey/webhook");
+
+		const res = await adminPost(
+			session,
+			"/admin/misskey/save",
+			{
+				instance_url: "https://misskey.example",
+				bot_username: "paabbot",
+				hook_secret: secret,
+				sender_agent: "misskey-sender",
+				category: "misskey",
+				default_agent: "muse",
+			},
+			T0 + 2,
+		);
+		expect(res.html).not.toContain(secret);
+		const after = await adminGet(session, "/admin/misskey", T0 + 3);
+		expect(after.html).toContain("paabbot");
+		expect(after.html).toContain("muse");
+		expect(after.html).not.toContain(secret);
+	});
+
 	it("rejects invalid inputs (SSRF URL, bad header, bad whsec_) and enforces owner-only mutations", async () => {
 		const agent = await seedAgent(db, { name: "muse" });
 		const session = await openSession(T0);

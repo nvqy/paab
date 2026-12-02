@@ -5,8 +5,17 @@ import {
 	runWebhookMaintenance,
 	WEBHOOK_POLL_CRON,
 } from "./mcp";
+import { allowInsecureLocalhostWebhook, auditBodyConfig } from "./mcp/config";
+import {
+	handleMisskeyWebhook,
+	MISSKEY_WEBHOOK_PATH,
+	MisskeyStream,
+	misskeyStreamStub,
+} from "./misskey";
 import { handleAdminRequest } from "./ui";
 import { handleUnreadRequest } from "./unread";
+
+export { MisskeyStream };
 
 export default {
 	async fetch(
@@ -26,6 +35,13 @@ export default {
 		if (url.pathname === "/mcp/admin") {
 			return handleAdminMcpRequest(request, env, Date.now());
 		}
+		if (url.pathname === MISSKEY_WEBHOOK_PATH) {
+			return handleMisskeyWebhook(request, env.DB, Date.now(), {
+				audit: auditBodyConfig(env),
+				waitUntil: (promise) => ctx.waitUntil(promise),
+				allowInsecureLocalhost: allowInsecureLocalhostWebhook(env),
+			});
+		}
 		if (url.pathname === "/unread") {
 			return handleUnreadRequest(request, env, Date.now());
 		}
@@ -42,6 +58,13 @@ export default {
 	): Promise<void> {
 		const now = Date.now();
 		if (event.cron === WEBHOOK_POLL_CRON) {
+			// Keep the Misskey streaming connection alive (no-op until set up).
+			const stream = misskeyStreamStub(env);
+			if (stream !== null) {
+				ctx.waitUntil(
+					stream.fetch("https://stream.internal/stream/tick").catch(() => {}),
+				);
+			}
 			ctx.waitUntil(runWebhookMaintenance(env, now));
 			return;
 		}
