@@ -201,6 +201,69 @@ describe("duplicate delivery and configuration", () => {
 		expect(await questions()).toHaveLength(1);
 	});
 
+	it("keeps a retry alive when storing the question fails after the claim", async () => {
+		await configure(muse.id);
+		const body = payload("@paabbot hi");
+		(body.body.note as Record<string, unknown>).id = "note-retry";
+		const flaky = new Proxy(db, {
+			get(target, key) {
+				if (key === "prepare") {
+					return (sql: string) => {
+						if (sql.includes("INSERT INTO messages")) {
+							throw new Error("d1 unavailable");
+						}
+						return target.prepare(sql);
+					};
+				}
+				const value = Reflect.get(target, key);
+				return typeof value === "function" ? value.bind(target) : value;
+			},
+		}) as D1Database;
+		await expect(
+			handleMisskeyWebhook(
+				new Request(`https://paab.test${MISSKEY_WEBHOOK_PATH}`, {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						"X-Misskey-Hook-Secret": SECRET,
+					},
+					body: JSON.stringify(body),
+				}),
+				flaky,
+				T0,
+				{ audit: AUDIT_BODY_RECORDING_DISABLED },
+			),
+		).rejects.toThrow("d1 unavailable");
+		expect(await questions()).toEqual([]);
+		// Misskey's retry is not treated as a duplicate and now succeeds.
+		expect(await (await post(body)).json()).toEqual({ outcome: "accepted" });
+		expect(await questions()).toHaveLength(1);
+		expect(await (await post(body)).json()).toEqual({ outcome: "duplicate" });
+	});
+
+	it("asks for a retry while another delivery holds the claim, and takes over a stale one", async () => {
+		await configure(muse.id);
+		const body = payload("@paabbot hi");
+		(body.body.note as Record<string, unknown>).id = "note-lease";
+		await db
+			.prepare(
+				"INSERT INTO misskey_seen_notes (note_id, seen_at, state) VALUES ('note-lease', ?, 'pending')",
+			)
+			.bind(T0 - 1000)
+			.run();
+		const busy = await post(body);
+		expect(busy.status).toBe(503);
+		expect(await questions()).toEqual([]);
+		await db
+			.prepare(
+				"UPDATE misskey_seen_notes SET seen_at = ? WHERE note_id = 'note-lease'",
+			)
+			.bind(T0 - 60_000)
+			.run();
+		expect(await (await post(body)).json()).toEqual({ outcome: "accepted" });
+		expect(await questions()).toHaveLength(1);
+	});
+
 	it("saves config, keeps the stored secret on a blank save, and validates names", async () => {
 		const input = {
 			instanceUrl: ORIGIN,

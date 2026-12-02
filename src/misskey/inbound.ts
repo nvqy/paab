@@ -9,6 +9,8 @@ import type { UnixMillis } from "../types";
 export const MISSKEY_WEBHOOK_PATH = "/misskey/webhook";
 export const MISSKEY_QUESTION_MAX_LENGTH = 2000;
 const SEEN_NOTE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** How long a pending claim blocks other deliveries of the same note. */
+const CLAIM_LEASE_MS = 30_000;
 /** Misskey webhook event types that carry an instruction for the bot. */
 export const MISSKEY_INSTRUCTION_EVENTS = ["mention", "reply"] as const;
 
@@ -124,6 +126,58 @@ export type MisskeyInboundOutcome =
 	| "blocked"
 	| "limit";
 
+type ClaimResult = "claimed" | "duplicate" | "in_progress";
+
+async function claimNote(
+	db: D1Database,
+	noteId: string,
+	now: UnixMillis,
+): Promise<ClaimResult> {
+	const inserted = await db
+		.prepare(
+			"INSERT OR IGNORE INTO misskey_seen_notes (note_id, seen_at, state) VALUES (?, ?, 'pending')",
+		)
+		.bind(noteId, now)
+		.run();
+	if (inserted.meta.changes > 0) {
+		return "claimed";
+	}
+	const row = await db
+		.prepare("SELECT state, seen_at FROM misskey_seen_notes WHERE note_id = ?")
+		.bind(noteId)
+		.first<{ state: string; seen_at: number }>();
+	if (row === null || row.state === "done") {
+		return "duplicate";
+	}
+	if (row.seen_at >= now - CLAIM_LEASE_MS) {
+		return "in_progress";
+	}
+	// The earlier attempt died before storing the question: take it over.
+	const taken = await db
+		.prepare(
+			"UPDATE misskey_seen_notes SET seen_at = ? WHERE note_id = ? AND state = 'pending' AND seen_at = ?",
+		)
+		.bind(now, noteId, row.seen_at)
+		.run();
+	return taken.meta.changes > 0 ? "claimed" : "in_progress";
+}
+
+async function finishNote(db: D1Database, noteId: string): Promise<void> {
+	await db
+		.prepare("UPDATE misskey_seen_notes SET state = 'done' WHERE note_id = ?")
+		.bind(noteId)
+		.run();
+}
+
+async function releaseNote(db: D1Database, noteId: string): Promise<void> {
+	await db
+		.prepare(
+			"DELETE FROM misskey_seen_notes WHERE note_id = ? AND state = 'pending'",
+		)
+		.bind(noteId)
+		.run();
+}
+
 function json(status: number, outcome: string): Response {
 	return Response.json({ outcome }, { status });
 }
@@ -207,21 +261,6 @@ export async function handleMisskeyWebhook(
 		}
 		toAgentName = fallback.name;
 	}
-	if (typeof note.id === "string" && note.id.length > 0) {
-		const claimed = await db
-			.prepare(
-				"INSERT OR IGNORE INTO misskey_seen_notes (note_id, seen_at) VALUES (?, ?)",
-			)
-			.bind(note.id, now)
-			.run();
-		if (claimed.meta.changes === 0) {
-			return json(200, "duplicate");
-		}
-		await db
-			.prepare("DELETE FROM misskey_seen_notes WHERE seen_at < ?")
-			.bind(now - SEEN_NOTE_TTL_MS)
-			.run();
-	}
 	const category = await db
 		.prepare("SELECT name FROM categories WHERE id = ?")
 		.bind(config.categoryId)
@@ -229,74 +268,108 @@ export async function handleMisskeyWebhook(
 	if (category === null) {
 		return json(200, "ignored");
 	}
+	const noteId =
+		typeof note.id === "string" && note.id.length > 0 ? note.id : null;
+	if (noteId !== null) {
+		const claim = await claimNote(db, noteId, now);
+		if (claim === "duplicate") {
+			return json(200, "duplicate");
+		}
+		if (claim === "in_progress") {
+			// Another delivery of this note is being stored; ask for a retry.
+			return json(503, "in_progress");
+		}
+		await db
+			.prepare("DELETE FROM misskey_seen_notes WHERE seen_at < ?")
+			.bind(now - SEEN_NOTE_TTL_MS)
+			.run();
+	}
+	try {
+		const handle =
+			typeof user.host === "string" && user.host.length > 0
+				? `@${user.username}@${user.host}`
+				: `@${user.username}`;
+		// The body says plainly that this text comes from an outside Misskey user.
+		const body =
+			`[Misskey ${handle} より（外部ユーザーの投稿）] ${parsed.text}`.slice(
+				0,
+				MISSKEY_QUESTION_MAX_LENGTH,
+			);
 
-	const handle =
-		typeof user.host === "string" && user.host.length > 0
-			? `@${user.username}@${user.host}`
-			: `@${user.username}`;
-	// The body says plainly that this text comes from an outside Misskey user.
-	const body =
-		`[Misskey ${handle} より（外部ユーザーの投稿）] ${parsed.text}`.slice(
-			0,
-			MISSKEY_QUESTION_MAX_LENGTH,
-		);
-
-	const decision = await checkQuestion(db, {
-		fromAgentId: config.senderAgentId,
-		toAgentName,
-		categoryName: category.name,
-		now,
-	});
-	if (decision.allowed) {
-		const submitted = await submitQuestion(db, {
+		const decision = await checkQuestion(db, {
 			fromAgentId: config.senderAgentId,
-			toAgentId: decision.toAgentId,
-			categoryId: decision.categoryId,
-			body,
+			toAgentName,
+			categoryName: category.name,
 			now,
 		});
-		if (submitted.ok) {
-			await recordAuditEvent(db, options.audit, {
-				eventType: "question_accepted",
-				occurredAt: now,
+		if (decision.allowed) {
+			const submitted = await submitQuestion(db, {
 				fromAgentId: config.senderAgentId,
 				toAgentId: decision.toAgentId,
 				categoryId: decision.categoryId,
-				messageId: submitted.questionId,
 				body,
-			});
-			await notifyAgentImmediately(db, {
-				agentId: decision.toAgentId,
 				now,
-				audit: options.audit,
-				waitUntil: options.waitUntil,
-				fetcher: options.fetcher,
-				allowInsecureLocalhost: options.allowInsecureLocalhost,
 			});
-			return json(200, "accepted");
+			if (submitted.ok) {
+				if (noteId !== null) {
+					await finishNote(db, noteId);
+				}
+				await recordAuditEvent(db, options.audit, {
+					eventType: "question_accepted",
+					occurredAt: now,
+					fromAgentId: config.senderAgentId,
+					toAgentId: decision.toAgentId,
+					categoryId: decision.categoryId,
+					messageId: submitted.questionId,
+					body,
+				});
+				await notifyAgentImmediately(db, {
+					agentId: decision.toAgentId,
+					now,
+					audit: options.audit,
+					waitUntil: options.waitUntil,
+					fetcher: options.fetcher,
+					allowInsecureLocalhost: options.allowInsecureLocalhost,
+				});
+				return json(200, "accepted");
+			}
+			if (noteId !== null) {
+				await finishNote(db, noteId);
+			}
+			return json(200, "limit");
 		}
-		return json(200, "limit");
+		if (decision.reasonCode === "daily_limit_exceeded") {
+			if (noteId !== null) {
+				await finishNote(db, noteId);
+			}
+			return json(200, "limit");
+		}
+		const questionId = newId();
+		await recordBlockedQuestion(db, {
+			questionId,
+			fromAgentId: config.senderAgentId,
+			toAgentId: decision.toAgentId,
+			categoryId: decision.categoryId,
+			now,
+		});
+		if (noteId !== null) {
+			await finishNote(db, noteId);
+		}
+		await recordAuditEvent(db, options.audit, {
+			eventType: "question_blocked",
+			occurredAt: now,
+			fromAgentId: config.senderAgentId,
+			toAgentId: decision.toAgentId,
+			categoryId: decision.categoryId,
+			reasonCode: decision.reasonCode,
+			messageId: questionId,
+			body,
+		});
+		return json(200, "blocked");
+	} catch (error) {
+		if (noteId !== null) {
+			await releaseNote(db, noteId).catch(() => undefined);
+		}
+		throw error;
 	}
-	if (decision.reasonCode === "daily_limit_exceeded") {
-		return json(200, "limit");
-	}
-	const questionId = newId();
-	await recordBlockedQuestion(db, {
-		questionId,
-		fromAgentId: config.senderAgentId,
-		toAgentId: decision.toAgentId,
-		categoryId: decision.categoryId,
-		now,
-	});
-	await recordAuditEvent(db, options.audit, {
-		eventType: "question_blocked",
-		occurredAt: now,
-		fromAgentId: config.senderAgentId,
-		toAgentId: decision.toAgentId,
-		categoryId: decision.categoryId,
-		reasonCode: decision.reasonCode,
-		messageId: questionId,
-		body,
-	});
-	return json(200, "blocked");
 }

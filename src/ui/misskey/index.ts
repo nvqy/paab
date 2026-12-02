@@ -46,6 +46,7 @@ async function handleGet(ctx: AdminGetContext): Promise<Response> {
 
 async function handleSave(ctx: AdminPostContext): Promise<Response> {
 	const field = (name: string) => ctx.form.get(name) ?? "";
+	const before = await getMisskeyInboundView(ctx.env.DB);
 	const result = await saveMisskeyInbound(ctx.env.DB, {
 		instanceUrl: field("instance_url"),
 		botUsername: field("bot_username"),
@@ -61,6 +62,18 @@ async function handleSave(ctx: AdminPostContext): Promise<Response> {
 			kind: "error",
 			message: result.message,
 		});
+	}
+	// A different origin or bot invalidates the stored token, socket and cursor.
+	const after = await getMisskeyInboundView(ctx.env.DB);
+	if (
+		before !== null &&
+		after !== null &&
+		(before.instanceOrigin !== after.instanceOrigin ||
+			before.botUsername !== after.botUsername)
+	) {
+		await misskeyStreamStub(ctx.env as StreamEnv)
+			?.fetch("https://stream.internal/stream/clear", { method: "POST" })
+			.catch(() => undefined);
 	}
 	const token = field("stream_token").trim();
 	if (token.length > 0) {

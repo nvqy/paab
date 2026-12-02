@@ -16,9 +16,13 @@ CREATE TABLE misskey_inbound (
 	updated_at INTEGER NOT NULL
 ) STRICT;
 
--- Notes already handled, so a mention that arrives by both the webhook and
--- the streaming connection becomes one question.
+-- Notes taken in by the webhook or the streaming connection, so a mention
+-- that arrives by both becomes one question. A note is first claimed as
+-- 'pending' and becomes 'done' only after its question (or blocked record) is
+-- stored. A pending claim whose lease has run out can be claimed again, so a
+-- failure between the claim and the question does not swallow Misskey's retry.
 CREATE TABLE misskey_seen_notes (
 	note_id TEXT PRIMARY KEY NOT NULL,
-	seen_at INTEGER NOT NULL
+	seen_at INTEGER NOT NULL,
+	state TEXT NOT NULL DEFAULT 'done' CHECK (state IN ('pending', 'done'))
 ) STRICT;
