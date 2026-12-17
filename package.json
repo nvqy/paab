@@ -27,17 +27,17 @@
 		"revoke-token": "npm run -s cli:build && node .wrangler/tmp/paab-cli.mjs revoke-token"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "2.6.8",
-		"@cloudflare/vitest-plugin": "1.9.0",
-		"@modelcontextprotocol/client": "2.4.0",
-		"@types/node": "26.6.6",
+		"@biomejs/biome": "2.6.11",
+		"@cloudflare/vitest-plugin": "1.11.3",
+		"@modelcontextprotocol/client": "2.5.0",
+		"@types/node": "26.6.12",
 		"esbuild": "0.28.2",
 		"typescript": "7.0.2",
-		"vitest": "5.1.1",
-		"wrangler": "4.166.0"
+		"vitest": "5.1.2",
+		"wrangler": "4.173.1"
 	},
 	"dependencies": {
-		"@modelcontextprotocol/server": "2.4.0",
+		"@modelcontextprotocol/server": "2.5.0",
 		"zod": "4.6.7"
 	}
 }
