@@ -1,9 +1,12 @@
 import type { AuditBodyConfig } from "../audit";
-import { recordAuditEvent } from "../audit";
-import { newId } from "../db";
+import { claimDailyLimitBlockedAudit, recordAuditEvent } from "../audit";
 import { recordBlockedQuestion, submitQuestion } from "../inbox";
-import { queueWakeNow, type WebhookFetcher } from "../notify";
-import { checkQuestion } from "../policy";
+import {
+	queueWakeNow,
+	scheduleDelayedWake,
+	type WebhookFetcher,
+} from "../notify";
+import { checkQuestion, UTC_DAY_MS, utcDayStart } from "../policy";
 import type { UnixMillis } from "../types";
 
 export const MISSKEY_WEBHOOK_PATH = "/misskey/webhook";
@@ -169,25 +172,21 @@ async function claimNote(
  */
 async function wakeOnce(
 	db: D1Database,
-	noteId: string | null,
+	noteId: string,
 	options: Parameters<typeof queueWakeNow>[1],
 ): Promise<void> {
-	if (noteId !== null) {
-		const row = await db
-			.prepare("SELECT woken FROM misskey_seen_notes WHERE note_id = ?")
-			.bind(noteId)
-			.first<{ woken: number }>();
-		if (row !== null && row.woken === 1) {
-			return;
-		}
+	const row = await db
+		.prepare("SELECT woken FROM misskey_seen_notes WHERE note_id = ?")
+		.bind(noteId)
+		.first<{ woken: number }>();
+	if (row !== null && row.woken === 1) {
+		return;
 	}
 	await queueWakeNow(db, options);
-	if (noteId !== null) {
-		await db
-			.prepare("UPDATE misskey_seen_notes SET woken = 1 WHERE note_id = ?")
-			.bind(noteId)
-			.run();
-	}
+	await db
+		.prepare("UPDATE misskey_seen_notes SET woken = 1 WHERE note_id = ?")
+		.bind(noteId)
+		.run();
 }
 
 async function finishNote(db: D1Database, noteId: string): Promise<void> {
@@ -336,23 +335,23 @@ export async function handleMisskeyWebhook(
 	}
 	const noteId =
 		typeof note.id === "string" && note.id.length > 0 ? note.id : null;
-	if (noteId !== null) {
-		const claim = await claimNote(db, noteId, now);
-		if (claim === "duplicate") {
-			return json(200, "duplicate");
-		}
-		if (claim === "in_progress") {
-			// Another delivery of this note is being stored; ask for a retry.
-			return json(503, "in_progress");
-		}
-		await db
-			.prepare("DELETE FROM misskey_seen_notes WHERE seen_at < ?")
-			.bind(now - SEEN_NOTE_TTL_MS)
-			.run();
+	if (noteId === null) {
+		return json(200, "ignored");
 	}
+	const claim = await claimNote(db, noteId, now);
+	if (claim === "duplicate") {
+		return json(200, "duplicate");
+	}
+	if (claim === "in_progress") {
+		// Another delivery of this note is being stored; ask for a retry.
+		return json(503, "in_progress");
+	}
+	await db
+		.prepare("DELETE FROM misskey_seen_notes WHERE seen_at < ?")
+		.bind(now - SEEN_NOTE_TTL_MS)
+		.run();
 	try {
-		const questionId =
-			noteId === null ? newId() : await questionIdForNote(noteId);
+		const questionId = await questionIdForNote(noteId);
 		const handle =
 			typeof user.host === "string" && user.host.length > 0
 				? `@${user.username}@${user.host}`
@@ -370,52 +369,54 @@ export async function handleMisskeyWebhook(
 			categoryName: category.name,
 			now,
 		});
-		if (noteId !== null) {
-			const stored = await db
-				.prepare("SELECT status, to_agent_id FROM messages WHERE id = ?")
-				.bind(questionId)
-				.first<{ status: string; to_agent_id: string | null }>();
-			if (stored !== null) {
-				// An earlier delivery already stored this note's question but
-				// failed before it finished. Complete what is missing (audit row
-				// and wake) without storing the question again, then finish.
-				if (stored.status === "blocked") {
-					if (!decision.allowed) {
-						await recordAuditOnce(db, options.audit, {
-							eventType: "question_blocked",
-							occurredAt: now,
-							fromAgentId: config.senderAgentId,
-							toAgentId: decision.toAgentId,
-							categoryId: decision.categoryId,
-							reasonCode: decision.reasonCode,
-							messageId: questionId,
-							body,
-						});
-					}
-				} else if (stored.to_agent_id !== null) {
+		const stored = await db
+			.prepare("SELECT status, to_agent_id FROM messages WHERE id = ?")
+			.bind(questionId)
+			.first<{ status: string; to_agent_id: string | null }>();
+		if (stored !== null) {
+			// An earlier delivery already stored this note's question but
+			// failed before it finished. Complete what is missing (audit row
+			// and wake) without storing the question again, then finish.
+			if (stored.status === "blocked") {
+				if (!decision.allowed) {
 					await recordAuditOnce(db, options.audit, {
-						eventType: "question_accepted",
+						eventType: "question_blocked",
 						occurredAt: now,
 						fromAgentId: config.senderAgentId,
-						toAgentId: stored.to_agent_id,
-						categoryId: config.categoryId,
+						toAgentId: decision.toAgentId,
+						categoryId: decision.categoryId,
+						reasonCode: decision.reasonCode,
 						messageId: questionId,
 						body,
 					});
-					if (stored.status === "pending") {
-						await wakeOnce(db, noteId, {
-							agentId: stored.to_agent_id,
-							now,
-							audit: options.audit,
-							waitUntil: options.waitUntil,
-							fetcher: options.fetcher,
-							allowInsecureLocalhost: options.allowInsecureLocalhost,
-						});
-					}
+					await scheduleDelayedWake(db, {
+						agentId: config.senderAgentId,
+						now,
+					});
 				}
-				await finishNote(db, noteId);
-				return json(200, "duplicate");
+			} else if (stored.to_agent_id !== null) {
+				await recordAuditOnce(db, options.audit, {
+					eventType: "question_accepted",
+					occurredAt: now,
+					fromAgentId: config.senderAgentId,
+					toAgentId: stored.to_agent_id,
+					categoryId: config.categoryId,
+					messageId: questionId,
+					body,
+				});
+				if (stored.status === "pending") {
+					await wakeOnce(db, noteId, {
+						agentId: stored.to_agent_id,
+						now,
+						audit: options.audit,
+						waitUntil: options.waitUntil,
+						fetcher: options.fetcher,
+						allowInsecureLocalhost: options.allowInsecureLocalhost,
+					});
+				}
 			}
+			await finishNote(db, noteId);
+			return json(200, "duplicate");
 		}
 		if (decision.allowed) {
 			const submitted = await submitQuestion(db, {
@@ -444,21 +445,45 @@ export async function handleMisskeyWebhook(
 					fetcher: options.fetcher,
 					allowInsecureLocalhost: options.allowInsecureLocalhost,
 				});
-				if (noteId !== null) {
-					await finishNote(db, noteId);
-				}
+				await finishNote(db, noteId);
 				return json(200, "accepted");
 			}
-			if (noteId !== null) {
-				await finishNote(db, noteId);
-			}
+			await finishNote(db, noteId);
 			return json(200, "limit");
 		}
 		if (decision.reasonCode === "daily_limit_exceeded") {
-			if (noteId !== null) {
+			const dayStart = utcDayStart(now);
+			const claimed = await claimDailyLimitBlockedAudit(
+				db,
+				options.audit,
+				{
+					occurredAt: now,
+					fromAgentId: config.senderAgentId,
+					toAgentId: decision.toAgentId,
+					categoryId: decision.categoryId,
+					messageId: questionId,
+					body,
+				},
+				dayStart,
+				dayStart + UTC_DAY_MS,
+			);
+			if (!claimed) {
 				await finishNote(db, noteId);
+				return json(200, "limit");
 			}
-			return json(200, "limit");
+			await recordBlockedQuestion(db, {
+				questionId,
+				fromAgentId: config.senderAgentId,
+				toAgentId: decision.toAgentId,
+				categoryId: decision.categoryId,
+				now,
+			});
+			await scheduleDelayedWake(db, {
+				agentId: config.senderAgentId,
+				now,
+			});
+			await finishNote(db, noteId);
+			return json(200, "blocked");
 		}
 		await recordBlockedQuestion(db, {
 			questionId,
@@ -477,14 +502,14 @@ export async function handleMisskeyWebhook(
 			messageId: questionId,
 			body,
 		});
-		if (noteId !== null) {
-			await finishNote(db, noteId);
-		}
+		await scheduleDelayedWake(db, {
+			agentId: config.senderAgentId,
+			now,
+		});
+		await finishNote(db, noteId);
 		return json(200, "blocked");
 	} catch (error) {
-		if (noteId !== null) {
-			await releaseNote(db, noteId).catch(() => undefined);
-		}
+		await releaseNote(db, noteId).catch(() => undefined);
 		throw error;
 	}
 }

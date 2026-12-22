@@ -344,7 +344,7 @@ describe("validateMisskeyHandle", () => {
 			"@a b",
 			"@alice@",
 			"@alice@-bad",
-			"@" + "a".repeat(21),
+			`@${"a".repeat(21)}`,
 			"9abcdefghi",
 		]) {
 			expect(validateMisskeyHandle(raw).ok, raw).toBe(false);
