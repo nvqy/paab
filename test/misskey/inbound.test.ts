@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { AUDIT_BODY_RECORDING_DISABLED } from "../../src/audit";
 import { insertAllowRule } from "../../src/db";
+import { BRIDGE_REJECTION_DELAY_MS } from "../../src/inbox";
 import {
 	getMisskeyInboundView,
 	handleMisskeyWebhook,
@@ -15,6 +16,7 @@ import { seedAgent, seedCategory, T0 } from "../helpers/fixtures";
 
 const SECRET = "hook-secret-1";
 const ORIGIN = "https://misskey.example";
+let nextNoteId = 0;
 
 let db: D1Database;
 let sender: Agent;
@@ -41,8 +43,15 @@ function payload(
 		isBot: false,
 	},
 	type = "mention",
+	noteId?: string,
 ) {
-	return { server: ORIGIN, type, body: { note: { text, user } } };
+	nextNoteId += 1;
+	const id = noteId ?? `auto-note-${nextNoteId}`;
+	return {
+		server: ORIGIN,
+		type,
+		body: { note: { id, text, user } },
+	};
 }
 
 async function post(body: unknown, secret: string | null = SECRET) {
@@ -73,6 +82,7 @@ async function questions() {
 }
 
 beforeEach(async () => {
+	nextNoteId = 0;
 	db = await createTestDb();
 	sender = await seedAgent(db, { name: "misskey" });
 	muse = await seedAgent(db, { name: "muse" });
@@ -189,6 +199,88 @@ describe("handleMisskeyWebhook", () => {
 		const [q] = await questions();
 		expect(q?.status).toBe("blocked");
 		expect(q?.to_agent_id).toBe(lone.id);
+	});
+
+	it("schedules a delayed webhook wake for the sender when the bridge blocks a question", async () => {
+		await configure(muse.id);
+		await seedAgent(db, { name: "lone" });
+		await db
+			.prepare(
+				`INSERT INTO agent_webhooks (agent_id, url, auth_mode, secret, created_at, updated_at)
+				VALUES (?, 'https://hook.example/wake', 'bearer_header', 's3cret', ?, ?)`,
+			)
+			.bind(sender.id, T0, T0)
+			.run();
+		const body = payload("@paabbot lone 質問");
+		(body.body.note as Record<string, unknown>).id = "note-blocked";
+		expect(await (await post(body)).json()).toEqual({ outcome: "blocked" });
+		const delivery = await db
+			.prepare(
+				"SELECT agent_id, status, next_attempt_at FROM webhook_deliveries",
+			)
+			.first<{ agent_id: string; status: string; next_attempt_at: number }>();
+		expect(delivery).toMatchObject({
+			agent_id: sender.id,
+			status: "pending",
+			next_attempt_at: T0 + BRIDGE_REJECTION_DELAY_MS,
+		});
+	});
+
+	it("ignores Misskey notes that have no id", async () => {
+		await configure(muse.id);
+		const body = payload("@paabbot muse hi");
+		delete (body.body.note as Record<string, unknown>).id;
+		expect(await (await post(body)).json()).toEqual({ outcome: "ignored" });
+		expect(await questions()).toEqual([]);
+	});
+
+	it("matches MCP daily_limit_exceeded handling on the first over-limit note of a UTC day", async () => {
+		await configure(muse.id);
+		await db
+			.prepare("UPDATE agents SET daily_question_limit = 1 WHERE id = ?")
+			.bind(sender.id)
+			.run();
+		await db
+			.prepare(
+				`INSERT INTO agent_webhooks (agent_id, url, auth_mode, secret, created_at, updated_at)
+				VALUES (?, 'https://hook.example/wake', 'bearer_header', 's3cret', ?, ?)`,
+			)
+			.bind(sender.id, T0, T0)
+			.run();
+		const first = payload("@paabbot muse first");
+		(first.body.note as Record<string, unknown>).id = "note-quota-1";
+		expect(await (await post(first)).json()).toEqual({ outcome: "accepted" });
+
+		const second = payload("@paabbot muse second");
+		(second.body.note as Record<string, unknown>).id = "note-quota-2";
+		expect(await (await post(second)).json()).toEqual({ outcome: "blocked" });
+		expect(
+			(
+				await db
+					.prepare(
+						"SELECT count(*) AS n FROM messages WHERE kind = 'question' AND status = 'blocked'",
+					)
+					.first<{ n: number }>()
+			)?.n,
+		).toBe(1);
+		expect(
+			(
+				await db
+					.prepare("SELECT count(*) AS n FROM webhook_deliveries")
+					.first<{ n: number }>()
+			)?.n,
+		).toBe(1);
+
+		const third = payload("@paabbot muse third");
+		(third.body.note as Record<string, unknown>).id = "note-quota-3";
+		expect(await (await post(third)).json()).toEqual({ outcome: "limit" });
+		expect(
+			(
+				await db
+					.prepare("SELECT count(*) AS n FROM messages")
+					.first<{ n: number }>()
+			)?.n,
+		).toBe(3);
 	});
 });
 
